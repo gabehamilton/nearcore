@@ -71,6 +71,25 @@ would let nodes disagree on signature validity. The full protocol-level
 treatment of that property is tracked separately in protocol-design work and
 is out of scope for this document.
 
+##### Dependency cost (open finding)
+
+Pulling `libcrux-ml-dsa 0.0.9` into the workspace drags in a sizable transitive
+tree: `hax-lib` (verification annotations), `rand 0.10` / `chacha20` /
+`getrandom 0.4`, and a wit/wasm toolchain (`wit-bindgen`, `wit-component`,
+`wit-parser`, `wasm-metadata`). Against nearcore's strict
+`multiple-versions = "deny"` cargo-deny policy this introduces seven
+newly-duplicated crates (`cpufeatures`, `getrandom`, `rand`, `rand_core`,
+`wasm-encoder`, `wasmparser`, `wit-bindgen`), and `cargo audit` flags the new
+subtree. None of this is reachable on a default build (the dependency is
+optional and the feature is off), but cargo-deny runs `--all-features`.
+
+Because this backend is off-by-default and experimental, we deliberately do
+**not** modify the shared `deny.toml` / audit policy to accommodate it, so the
+`Cargo Deny` / `Cargo Audit` CI checks are expected to be red on a branch that
+enables it. The footprint is itself the finding: making libcrux viable for
+in-tree production use would first require either upstream slimming of its
+dependency graph or explicit, justified policy exceptions.
+
 ### 2. Protocol gating
 
 A single `ProtocolFeature::PostQuantumSignatures` gate controls:
