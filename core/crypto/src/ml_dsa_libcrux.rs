@@ -112,7 +112,7 @@ mod tests {
         let mut sparse = [0u8; SEED_LENGTH];
         sparse[0] = 1;
         sparse[SEED_LENGTH - 1] = 0x80;
-        vec![[0u8; SEED_LENGTH], [0xffu8; SEED_LENGTH], incrementing, sparse]
+        vec![[0u8; SEED_LENGTH], [255u8; SEED_LENGTH], incrementing, sparse]
     }
 
     /// Pull the raw aws-lc-rs keypair bytes for `seed` out of `near-crypto`.
@@ -188,17 +188,18 @@ mod tests {
         let seed = test_seeds()[0];
         let keys = generate_key_pair(&seed);
         let (aws_pk, _) = aws_key_pair(&seed);
-        let message = b"original message";
-        let tampered = b"original messagX";
+        let message = b"original message contents";
+        let mut tampered = *message;
+        tampered[0] ^= 0x01;
         let sig_bytes = sign(&keys.signing_key, message, &[7u8; 32]);
 
         // libcrux rejects the tampered message...
-        assert!(!verify(&keys.verification_key, tampered, &sig_bytes));
+        assert!(!verify(&keys.verification_key, &tampered, &sig_bytes));
         // ...and so does aws-lc-rs, on the byte-identical key.
         let public_key = PublicKey::MLDSA65(MlDsa65PublicKey(aws_pk));
         let signature = Signature::MLDSA65(MlDsa65Signature(sig_bytes));
-        assert!(!signature.verify(tampered, &public_key));
-        // Sanity: the untampered message still verifies under both.
+        assert!(!signature.verify(&tampered, &public_key));
+        // The original message still verifies under both backends.
         assert!(verify(&keys.verification_key, message, &signature_bytes_of(&signature)));
         assert!(signature.verify(message, &public_key));
     }
