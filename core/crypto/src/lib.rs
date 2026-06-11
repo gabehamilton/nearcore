@@ -19,6 +19,11 @@ mod errors;
 pub mod hash_domain;
 pub mod key_conversion;
 mod key_file;
+/// Second, formally verified ML-DSA-65 backend (libcrux). Compiled only under
+/// the `ml-dsa-libcrux` feature; see the module docs. The default backend
+/// remains aws-lc-rs (see the `signature` module).
+#[cfg(feature = "ml-dsa-libcrux")]
+pub mod ml_dsa_libcrux;
 mod signature;
 mod signer;
 mod test_utils;

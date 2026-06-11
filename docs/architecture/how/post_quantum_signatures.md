@@ -33,6 +33,44 @@ feature.
   reflects that AWS-LC may evolve these APIs. Pinning a version range is
   acceptable for the initial integration; rebench on every version bump.
 
+#### Second backend: libcrux (differential testing only)
+
+A second ML-DSA-65 implementation, [libcrux](https://github.com/cryspen/libcrux)
+(Cryspen), is wired in behind the **off-by-default** `ml-dsa-libcrux` cargo
+feature on `near-crypto`, in the `ml_dsa_libcrux` module. libcrux's ML-DSA
+primitive carries a hax→F\* verification of the algorithm itself; we inherit
+that proof rather than re-verifying the primitive, and we do **not** reuse
+unrelated proof artifacts (e.g. Apple corecrypto), which prove a different
+codebase and do not compose with libcrux's Rust.
+
+The libcrux backend changes **no runtime behavior** - aws-lc-rs remains the
+sole active backend on every default build path. libcrux exists so that
+differential tests can cross-check the two independent FIPS 204 implementations
+against each other, and so a future protocol change could switch the active
+backend with evidence in hand. Because the raw key/signature encodings are
+byte-identical across the two libraries, they are wire-compatible by
+construction.
+
+The differential tests (run with
+`cargo test -p near-crypto --features ml-dsa-libcrux`) establish:
+
+- **Key generation agrees byte-for-byte.** FIPS 204 `KeyGen_internal` is a pure
+  function of the 32-byte seed, so a conformant implementation must reproduce
+  the exact bytes; the test asserts libcrux and aws-lc-rs do.
+- **Signatures interoperate both ways.** aws-lc-rs signatures verify under
+  libcrux and vice versa, confirming the two share an acceptance rule (same
+  empty-context / domain-separation handling). Signature *bytes* are not
+  compared because hedged signing is randomized; only the accept/reject
+  decision is.
+- **Tampered messages are rejected by both.** Agreement on rejection, not just
+  acceptance.
+
+This agreement on the *acceptance rule* is the verification-consistency
+property that matters: divergent verification between implementations is what
+would let nodes disagree on signature validity. The full protocol-level
+treatment of that property is tracked separately in protocol-design work and
+is out of scope for this document.
+
 ### 2. Protocol gating
 
 A single `ProtocolFeature::PostQuantumSignatures` gate controls:

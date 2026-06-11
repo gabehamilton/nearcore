@@ -222,6 +222,10 @@ itertools = "0.14.0"
 itoa = "1.0"
 json_comments = "0.2.1"
 libc = "0.2.81"
+# Formally verified (hax->F*) ML-DSA-65 implementation, used behind the
+# `ml-dsa-libcrux` feature of near-crypto as a second backend for
+# differential testing against aws-lc-rs. Not on any default build path.
+libcrux-ml-dsa = { version = "0.0.9", default-features = false, features = ["std", "mldsa65"] }
 lru = "0.16.3"
 memoffset = "0.8"
 more-asserts = "0.2"
