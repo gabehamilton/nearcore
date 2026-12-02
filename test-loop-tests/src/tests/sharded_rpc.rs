@@ -1,7 +1,8 @@
 use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error};
 use near_async::time::Duration;
+use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
 use near_jsonrpc::client::ChunkId;
-use near_jsonrpc_primitives::errors::RpcError;
+use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
 use near_jsonrpc_primitives::message::Message;
 use near_jsonrpc_primitives::types::call_function::RpcCallFunctionRequest;
 use near_jsonrpc_primitives::types::changes::{
@@ -24,14 +25,19 @@ use near_jsonrpc_primitives::types::view_code::RpcViewCodeRequest;
 use near_jsonrpc_primitives::types::view_gas_key_nonces::RpcViewGasKeyNoncesRequest;
 use near_jsonrpc_primitives::types::view_state::RpcViewStateRequest;
 use near_o11y::testonly::init_test_logger;
+use near_primitives::action::{GlobalContractDeployMode, GlobalContractIdentifier};
+use near_primitives::errors::ActionsValidationError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{
     AccountId, Balance, BlockId, BlockReference, Finality, FunctionArgs, Gas, StoreKey,
     TransactionOrReceiptId,
 };
-use near_primitives::views::{QueryRequest, StateChangesRequestView};
+use near_primitives::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
+use near_primitives::views::{QueryRequest, StateChangesRequestView, StateInitView};
 use near_store::ShardUId;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// EXPERIMENTAL_view_account queries should be forwarded to the right shard.
 #[test]
@@ -174,12 +180,345 @@ fn test_rpc_query_unknown_access_key_error_format() {
             assert!(value.get("block_height").is_some());
             assert!(value.get("block_hash").is_some());
             let error_msg = value["error"].as_str().unwrap();
-            assert!(
-                error_msg.contains("does not exist while viewing"),
-                "unexpected error message: {error_msg}"
+            assert_eq!(
+                error_msg,
+                format!("access key {bogus_key} does not exist while viewing"),
+                "an existing account must report the key, not the account: {error_msg}"
             );
         }
         other => panic!("expected Response, got: {other:?}"),
+    }
+}
+
+/// `query` must report a missing account as a structured error, not a flat message.
+/// Legacy clients word-match the flat message and read an unrecognized one as a
+/// contract execution error. See nearcore#16185.
+#[test]
+fn test_rpc_query_unknown_account_error_format() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+
+    let nonexistent: AccountId = "nonexistent.near".parse().unwrap();
+    let bogus_key: near_crypto::PublicKey =
+        "ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp".parse().unwrap();
+
+    let response = h
+        .env
+        .runner_for_account(&h.zoe_node)
+        .run_with_jsonrpc_client(
+            |client| {
+                let request = Message::request(
+                    "query".to_string(),
+                    serde_json::to_value(RpcQueryRequest {
+                        block_reference: BlockReference::Finality(Finality::None),
+                        request: QueryRequest::ViewAccessKey {
+                            account_id: nonexistent.clone(),
+                            public_key: bogus_key.clone(),
+                        },
+                    })
+                    .unwrap(),
+                );
+                client.transport.send_jsonrpc_request(request, false)
+            },
+            Duration::seconds(5),
+        )
+        .unwrap();
+
+    match response {
+        Message::Response(resp) => {
+            let err = resp.result.expect_err("a missing account must be a structured error");
+            assert_rpc_error(&err, "UNKNOWN_ACCOUNT");
+        }
+        other => panic!("expected Response, got: {other:?}"),
+    }
+}
+
+/// The handler error `method` returns on `node`.
+fn handler_error(h: &mut TwoShardHarness, node: &AccountId, method: &str, params: &Value) -> Value {
+    let response = h
+        .env
+        .runner_for_account(node)
+        .run_with_jsonrpc_client(
+            |client| {
+                let request = Message::request(method.to_string(), params.clone());
+                client.transport.send_jsonrpc_request(request, false)
+            },
+            Duration::seconds(5),
+        )
+        .unwrap();
+    let Message::Response(response) = response else {
+        panic!("{method} on {node}: expected a response, got {response:?}");
+    };
+    let err = match response.result {
+        Ok(value) => panic!("{method} on {node}: expected an error, got {value}"),
+        Err(err) => err,
+    };
+    let Some(RpcErrorKind::HandlerError(cause)) = err.error_struct.as_ref() else {
+        panic!("{method} on {node}: expected a handler error, got {err:?}");
+    };
+    cause.as_ref().clone()
+}
+
+/// All six queries give a structured `UNINITIALIZED_ACCOUNT` for an uninitialized `0u`
+/// account, via `query` and `EXPERIMENTAL_*`.
+#[test]
+fn test_rpc_uninitialized_account_error_format() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+
+    // Funding a `0u` id leaves it uninitialized.
+    let public_key = SecretKey::from_seed(KeyType::ED25519, "uninitialized").public_key();
+    let state_init = UniversalStateInit::V1(UniversalStateInitV1 {
+        code: None,
+        data: BTreeMap::new(),
+        access_keys: BTreeSet::from([PublicKeyHandle::from(public_key.clone())]),
+    });
+    let account = state_init.derive_account_id();
+    let tx = h.env.node_for_account(&h.alice_node).tx_send_money(
+        &h.alice,
+        &account,
+        Balance::from_near(1),
+    );
+    h.env.runner_for_account(&h.alice_node).run_tx(tx, Duration::seconds(5));
+    h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(1);
+
+    let block_reference = BlockReference::Finality(Finality::None);
+    let queries = [
+        QueryRequest::CallFunction {
+            account_id: account.clone(),
+            method_name: "log_something".to_string(),
+            args: FunctionArgs::from(vec![]),
+            state_init: None,
+        },
+        QueryRequest::ViewCode { account_id: account.clone() },
+        QueryRequest::ViewState {
+            account_id: account.clone(),
+            prefix: StoreKey::from(vec![]),
+            after_key: None,
+            limit: None,
+            include_proof: false,
+        },
+        QueryRequest::ViewAccessKey { account_id: account.clone(), public_key: public_key.clone() },
+        QueryRequest::ViewAccessKeyList {
+            account_id: account.clone(),
+            after_key: None,
+            limit: None,
+        },
+        QueryRequest::ViewGasKeyNonces {
+            account_id: account.clone(),
+            public_key: public_key.clone(),
+        },
+    ];
+    let mut requests: Vec<_> = queries
+        .into_iter()
+        .map(|request| {
+            let params = RpcQueryRequest { block_reference: block_reference.clone(), request };
+            ("query", serde_json::to_value(params).unwrap())
+        })
+        .collect();
+    requests.extend([
+        (
+            "EXPERIMENTAL_call_function",
+            serde_json::to_value(RpcCallFunctionRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+                method_name: "log_something".to_string(),
+                args: FunctionArgs::from(vec![]),
+                state_init: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "EXPERIMENTAL_view_code",
+            serde_json::to_value(RpcViewCodeRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+            })
+            .unwrap(),
+        ),
+        (
+            "EXPERIMENTAL_view_state",
+            serde_json::to_value(RpcViewStateRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+                prefix: StoreKey::from(vec![]),
+                after_key: None,
+                limit: None,
+                include_proof: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "EXPERIMENTAL_view_access_key",
+            serde_json::to_value(RpcViewAccessKeyRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+                public_key: public_key.clone(),
+            })
+            .unwrap(),
+        ),
+        (
+            "EXPERIMENTAL_view_access_key_list",
+            serde_json::to_value(RpcViewAccessKeyListRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+                after_key: None,
+                limit: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "EXPERIMENTAL_view_gas_key_nonces",
+            serde_json::to_value(RpcViewGasKeyNoncesRequest {
+                block_reference: block_reference.clone(),
+                account_id: account.clone(),
+                public_key,
+            })
+            .unwrap(),
+        ),
+    ]);
+
+    // Locally and forwarded.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        for (method, params) in &requests {
+            let cause = handler_error(&mut h, &node, method, params);
+            assert_eq!(cause["name"], "UNINITIALIZED_ACCOUNT", "{method} on {node}");
+            assert_eq!(
+                cause["info"]["requested_account_id"],
+                account.as_str(),
+                "{method} on {node}"
+            );
+        }
+    }
+}
+
+/// `state_init` through `query` and `EXPERIMENTAL_call_function` on both nodes, errors included.
+#[test]
+fn test_rpc_call_function_with_state_init() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+    let deploy = h.env.node_for_account(&h.alice_node).tx_deploy_global_contract(
+        &h.alice,
+        near_test_contracts::rs_contract().to_vec(),
+        GlobalContractDeployMode::AccountId,
+    );
+    h.env.runner_for_account(&h.alice_node).run_tx(deploy, Duration::seconds(5));
+    // `run_tx` doesn't wait for the code's distribution.
+    h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(1);
+
+    let key = 7u64.to_le_bytes().to_vec();
+    let value = 42u64.to_le_bytes().to_vec();
+    let state_init = UniversalStateInit::V1(UniversalStateInitV1 {
+        code: Some(GlobalContractIdentifier::AccountId(h.alice.clone())),
+        data: BTreeMap::from([(key.clone(), value.clone())]),
+        access_keys: BTreeSet::new(),
+    });
+    let account = state_init.derive_account_id();
+    let state_init = StateInitView::Universal(state_init.to_raw());
+
+    // Locally and forwarded.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        let response = h
+            .env
+            .runner_for_account(&node)
+            .run_jsonrpc_query(
+                RpcQueryRequest {
+                    block_reference: BlockReference::Finality(Finality::None),
+                    request: QueryRequest::CallFunction {
+                        account_id: account.clone(),
+                        method_name: "read_value".to_string(),
+                        args: FunctionArgs::from(key.clone()),
+                        state_init: Some(state_init.clone()),
+                    },
+                },
+                Duration::seconds(5),
+            )
+            .unwrap();
+        let QueryResponseKind::CallResult(call) = response.kind else {
+            panic!("query on {node}: unexpected response {:?}", response.kind);
+        };
+        assert_eq!(call.result, value, "query on {node}");
+
+        let response = h
+            .env
+            .runner_for_account(&node)
+            .run_with_jsonrpc_client(
+                |client| {
+                    client.EXPERIMENTAL_call_function(RpcCallFunctionRequest {
+                        block_reference: BlockReference::Finality(Finality::None),
+                        account_id: account.clone(),
+                        method_name: "read_value".to_string(),
+                        args: FunctionArgs::from(key.clone()),
+                        state_init: Some(state_init.clone()),
+                    })
+                },
+                Duration::seconds(5),
+            )
+            .unwrap();
+        assert_eq!(response.result.result, value, "EXPERIMENTAL_call_function on {node}");
+    }
+
+    // Errors: an init for another account, and one with missing code.
+    let other = UniversalStateInit::V1(UniversalStateInitV1 {
+        code: None,
+        data: BTreeMap::new(),
+        access_keys: BTreeSet::new(),
+    });
+    let missing_code = GlobalContractIdentifier::CodeHash(CryptoHash::hash_bytes(b"missing"));
+    let missing = UniversalStateInit::V1(UniversalStateInitV1 {
+        code: Some(missing_code.clone()),
+        data: BTreeMap::new(),
+        access_keys: BTreeSet::new(),
+    });
+    let invalid_receiver = ActionsValidationError::InvalidUniversalStateInitReceiver {
+        derived_id: other.derive_account_id(),
+        receiver_id: account.clone(),
+    };
+    let cases = [
+        (
+            account,
+            other.to_raw(),
+            "INVALID_STATE_INIT",
+            "error",
+            serde_json::to_value(invalid_receiver).unwrap(),
+        ),
+        (
+            missing.derive_account_id(),
+            missing.to_raw(),
+            "NO_GLOBAL_CONTRACT_CODE",
+            "identifier",
+            serde_json::to_value(missing_code).unwrap(),
+        ),
+    ];
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        for (account_id, raw, name, field, expected) in &cases {
+            let state_init = Some(StateInitView::Universal(raw.clone()));
+            let query = RpcQueryRequest {
+                block_reference: BlockReference::Finality(Finality::None),
+                request: QueryRequest::CallFunction {
+                    account_id: account_id.clone(),
+                    method_name: "read_value".to_string(),
+                    args: FunctionArgs::from(key.clone()),
+                    state_init: state_init.clone(),
+                },
+            };
+            let call = RpcCallFunctionRequest {
+                block_reference: BlockReference::Finality(Finality::None),
+                account_id: account_id.clone(),
+                method_name: "read_value".to_string(),
+                args: FunctionArgs::from(key.clone()),
+                state_init,
+            };
+            let requests = [
+                ("query", serde_json::to_value(query).unwrap()),
+                ("EXPERIMENTAL_call_function", serde_json::to_value(call).unwrap()),
+            ];
+            for (method, params) in &requests {
+                let cause = handler_error(&mut h, &node, method, params);
+                assert_eq!(cause["name"], *name, "{method} on {node}");
+                assert_eq!(cause["info"][*field], *expected, "{method} on {node}");
+            }
+        }
     }
 }
 
@@ -277,7 +616,11 @@ fn test_rpc_query_view_access_key_list_forwarding() {
             let result = h.env.runner_for_account(node_id).run_jsonrpc_query(
                 RpcQueryRequest {
                     block_reference: BlockReference::Finality(Finality::None),
-                    request: QueryRequest::ViewAccessKeyList { account_id: account.clone() },
+                    request: QueryRequest::ViewAccessKeyList {
+                        account_id: account.clone(),
+                        after_key: None,
+                        limit: None,
+                    },
                 },
                 Duration::seconds(5),
             )?;
@@ -314,6 +657,7 @@ fn test_rpc_query_call_function_forwarding() {
                         account_id: account.clone(),
                         method_name: "log_something".to_string(),
                         args: FunctionArgs::from(vec![]),
+                        state_init: None,
                     },
                 },
                 Duration::seconds(5),
@@ -450,6 +794,7 @@ fn test_rpc_query_call_function_error_format() {
                             account_id: alice.clone(),
                             method_name: "nonexistent_method".to_string(),
                             args: FunctionArgs::from(vec![]),
+                            state_init: None,
                         },
                     })
                     .unwrap(),
@@ -488,17 +833,15 @@ fn test_rpc_receipt_forwarding() {
     let zoe = h.zoe.clone();
     let validator = h.validator.clone();
     let tx = h.env.node_for_account(&validator).tx_send_money(&alice, &zoe, Balance::from_near(1));
-    let tx_hash = tx.get_hash();
-    h.env.node_for_account(&validator).submit_tx(tx);
+    let tx_hash = h.env.node_for_account(&validator).submit_tx(tx);
 
     // Wait for execution to complete.
     let target_height = h.env.node_for_account(&validator).head().height + 10;
     h.env.runner_for_account(&validator).run_until_executed_height(target_height);
 
     // Get receipt ID from the transaction outcome.
-    let outcome =
-        h.env.node_for_account(&validator).client().chain.get_execution_outcome(&tx_hash).unwrap();
-    let receipt_id = outcome.outcome_with_id.outcome.receipt_ids[0];
+    let outcome = h.env.node_for_account(&validator).execution_outcome(tx_hash);
+    let receipt_id = outcome.outcome.receipt_ids[0];
 
     let run_receipt_query = |h: &mut TwoShardHarness,
                              node_id: &AccountId,
@@ -656,6 +999,8 @@ fn test_rpc_experimental_view_access_key_list_forwarding() {
                     client.EXPERIMENTAL_view_access_key_list(RpcViewAccessKeyListRequest {
                         block_reference: BlockReference::Finality(Finality::None),
                         account_id: account.clone(),
+                        after_key: None,
+                        limit: None,
                     })
                 },
                 Duration::seconds(5),
@@ -728,6 +1073,7 @@ fn test_rpc_experimental_call_function_forwarding() {
                         account_id: account.clone(),
                         method_name: "log_something".to_string(),
                         args: FunctionArgs::from(vec![]),
+                        state_init: None,
                     })
                 },
                 Duration::seconds(5),
@@ -787,9 +1133,7 @@ fn test_rpc_experimental_congestion_level_chunk_hash_forwarding() {
 
     // Get a chunk hash from the head block.
     let validator = h.validator.clone();
-    let head = h.env.node_for_account(&validator).head();
-    let head_block =
-        h.env.node_for_account(&validator).client().chain.get_block(&head.last_block_hash).unwrap();
+    let head_block = h.env.node_for_account(&validator).head_block();
     let chunk_hash = head_block.chunks()[0].chunk_hash().0;
 
     let mut run_congestion_level =
@@ -887,9 +1231,7 @@ fn test_rpc_chunk_hash_forwarding() {
 
     // Get chunk hashes from both shards in the head block.
     let validator = h.validator.clone();
-    let head = h.env.node_for_account(&validator).head();
-    let head_block =
-        h.env.node_for_account(&validator).client().chain.get_block(&head.last_block_hash).unwrap();
+    let head_block = h.env.node_for_account(&validator).head_block();
     let chunk_hash_shard0 = head_block.chunks()[0].chunk_hash().0;
     let chunk_hash_shard1 = head_block.chunks()[1].chunk_hash().0;
 
@@ -952,6 +1294,7 @@ fn test_rpc_experimental_call_function_error_format() {
                     account_id: h.alice.clone(),
                     method_name: "nonexistent_method".to_string(),
                     args: FunctionArgs::from(vec![]),
+                    state_init: None,
                 })
             },
             Duration::seconds(5),
@@ -1085,6 +1428,7 @@ fn test_rpc_call_function_finality_final() {
                         account_id: account.clone(),
                         method_name: "log_something".to_string(),
                         args: FunctionArgs::from(vec![]),
+                        state_init: None,
                     },
                 },
                 Duration::seconds(5),
@@ -1244,8 +1588,7 @@ fn test_rpc_light_client_proof_forwarding() {
     let zoe_node = h.zoe_node.clone();
 
     let tx = h.env.node_for_account(&validator).tx_send_money(&alice, &zoe, Balance::from_near(1));
-    let tx_hash = tx.get_hash();
-    h.env.node_for_account(&validator).submit_tx(tx);
+    let tx_hash = h.env.node_for_account(&validator).submit_tx(tx);
 
     // Wait for tx + receipt to execute and for several further blocks so the
     // outcome's block is final and we have a final head ahead of it. Advance
@@ -1259,8 +1602,6 @@ fn test_rpc_light_client_proof_forwarding() {
     let receipt_id = h
         .env
         .node_for_account(&validator)
-        .client()
-        .chain
         .get_execution_outcome(&tx_hash)
         .unwrap()
         .outcome_with_id
@@ -1269,8 +1610,7 @@ fn test_rpc_light_client_proof_forwarding() {
 
     // Pick the final head from an RPC node so the block is guaranteed to be
     // canonical on the node that actually answers the request.
-    let light_client_head =
-        h.env.node_for_account(&alice_node).client().chain.final_head().unwrap().last_block_hash;
+    let light_client_head = h.env.node_for_account(&alice_node).final_head().last_block_hash;
 
     let run_proof_query = |h: &mut TwoShardHarness,
                            node_id: &AccountId,
@@ -1345,8 +1685,7 @@ fn test_rpc_light_client_proof_unknown_outcome() {
     h.env.runner_for_account(&alice_node).run_until_executed_height(target_height);
     h.env.runner_for_account(&zoe_node).run_until_executed_height(target_height);
 
-    let light_client_head =
-        h.env.node_for_account(&alice_node).client().chain.final_head().unwrap().last_block_hash;
+    let light_client_head = h.env.node_for_account(&alice_node).final_head().last_block_hash;
 
     let run_proof_query = |h: &mut TwoShardHarness,
                            node_id: &AccountId,
@@ -1398,15 +1737,13 @@ fn test_rpc_changes_in_block_scatter_gather() {
     let zoe = h.zoe.clone();
     let validator = h.validator.clone();
     let tx = h.env.node_for_account(&validator).tx_send_money(&alice, &zoe, Balance::from_near(1));
-    let tx_hash = tx.get_hash();
-    h.env.node_for_account(&validator).submit_tx(tx);
+    let tx_hash = h.env.node_for_account(&validator).submit_tx(tx);
 
     let target_height = h.env.node_for_account(&validator).head().height + 10;
     h.env.runner_for_account(&validator).run_until_executed_height(target_height);
 
     // Find the block where the transaction was executed (has alice's state changes).
-    let outcome =
-        h.env.node_for_account(&validator).client().chain.get_execution_outcome(&tx_hash).unwrap();
+    let outcome = h.env.node_for_account(&validator).execution_outcome_with_proof(tx_hash);
     let block_hash = outcome.block_hash;
 
     let run_block_effects = |h: &mut TwoShardHarness,
@@ -1461,28 +1798,16 @@ fn test_rpc_changes_scatter_gather() {
         h.env.node_for_account(&validator).tx_send_money(&alice, &validator, Balance::from_near(1));
     let tx_zoe =
         h.env.node_for_account(&validator).tx_send_money(&zoe, &validator, Balance::from_near(1));
-    let tx_alice_hash = tx_alice.get_hash();
-    let tx_zoe_hash = tx_zoe.get_hash();
-    h.env.node_for_account(&validator).submit_tx(tx_alice);
-    h.env.node_for_account(&validator).submit_tx(tx_zoe);
+    let tx_alice_hash = h.env.node_for_account(&validator).submit_tx(tx_alice);
+    let tx_zoe_hash = h.env.node_for_account(&validator).submit_tx(tx_zoe);
 
     let target_height = h.env.node_for_account(&validator).head().height + 10;
     h.env.runner_for_account(&validator).run_until_executed_height(target_height);
 
-    let alice_outcome = h
-        .env
-        .node_for_account(&validator)
-        .client()
-        .chain
-        .get_execution_outcome(&tx_alice_hash)
-        .unwrap();
-    let zoe_outcome = h
-        .env
-        .node_for_account(&validator)
-        .client()
-        .chain
-        .get_execution_outcome(&tx_zoe_hash)
-        .unwrap();
+    let alice_outcome =
+        h.env.node_for_account(&validator).get_execution_outcome(&tx_alice_hash).unwrap();
+    let zoe_outcome =
+        h.env.node_for_account(&validator).get_execution_outcome(&tx_zoe_hash).unwrap();
 
     // Both TXs are on different shards, so they execute in chunks of the same block.
     let block_hash = alice_outcome.block_hash;
@@ -1617,14 +1942,12 @@ fn test_rpc_changes_single_access_key_scatter_gather() {
 
     // Create a transaction so alice has access key changes in a block.
     let tx = h.env.node_for_account(&validator).tx_send_money(&alice, &zoe, Balance::from_near(1));
-    let tx_hash = tx.get_hash();
-    h.env.node_for_account(&validator).submit_tx(tx);
+    let tx_hash = h.env.node_for_account(&validator).submit_tx(tx);
 
     let target_height = h.env.node_for_account(&validator).head().height + 10;
     h.env.runner_for_account(&validator).run_until_executed_height(target_height);
 
-    let outcome =
-        h.env.node_for_account(&validator).client().chain.get_execution_outcome(&tx_hash).unwrap();
+    let outcome = h.env.node_for_account(&validator).execution_outcome_with_proof(tx_hash);
     let block_hash = outcome.block_hash;
 
     let zoe_node = h.zoe_node.clone();

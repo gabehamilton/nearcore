@@ -180,7 +180,6 @@ impl<'a, Memory: ArenaMemory> ArenaPtr<'a, Memory> {
     }
 }
 
-/// Represents a slice of memory in the arena.
 #[derive_where(Clone)]
 pub struct ArenaSlice<'a, Memory: ArenaMemory> {
     arena: &'a Memory,
@@ -252,12 +251,6 @@ impl<'a, Memory: ArenaMemoryMut> ArenaPtrMut<'a, Memory> {
     /// Like `slice` but makes a mutable slice.
     pub fn slice_mut(&mut self, offset: usize, len: usize) -> ArenaSliceMut<'_, Memory> {
         ArenaSliceMut { arena: self.arena, pos: self.pos.offset_by(offset), len }
-    }
-
-    /// Provides mutable access to the whole memory, while holding a mutable
-    /// reference to the pointer.
-    pub fn arena_mut(&mut self) -> &mut Memory {
-        &mut self.arena
     }
 }
 

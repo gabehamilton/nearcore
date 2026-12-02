@@ -4,23 +4,23 @@
 
 use crate::utils::peer_manager_mock::PeerManagerMock;
 use near_async::ActorSystem;
+use near_async::futures::RayonAsyncComputationSpawner;
 use near_async::messaging::{CanSend, IntoMultiSender, IntoSender, LateBoundSender, Sender, noop};
 use near_async::multithread::MultithreadRuntimeHandle;
 use near_async::time::{Clock, Duration, Utc};
 use near_async::tokio::TokioRuntimeHandle;
-use near_chain::rayon_spawner::RayonAsyncComputationSpawner;
 use near_chain::resharding::resharding_actor::ReshardingActor;
 use near_chain::resharding::types::ReshardingSender;
 use near_chain::state_snapshot_actor::SnapshotCallbacks;
 use near_chain::types::{ChainConfig, RuntimeAdapter};
 use near_chain::{Chain, ChainGenesis, DoomslugThresholdMode};
+use near_chain_configs::default_chunks_cache_height_horizon;
 use near_chain_configs::test_utils::TestClientConfigParams;
 use near_chain_configs::{
     ChunkDistributionNetworkConfig, ClientConfig, Genesis, MutableConfigValue,
     MutableValidatorSigner, ProtocolVersionCheckConfig, ReshardingConfig, ReshardingHandle,
     TrackedShardsConfig,
 };
-use near_chunks::DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON;
 use near_chunks::adapter::ShardsManagerRequestFromClient;
 use near_chunks::client::ShardsManagerResponse;
 use near_chunks::shards_manager_actor::{ShardsManagerActor, start_shards_manager};
@@ -230,7 +230,7 @@ fn setup(
         resharding_sender.into_multi_sender(),
         block_notification_watch_sender,
         SpiceClientConfig {
-            chunk_executor_sender: noop().into_sender(),
+            chunk_executor_sender: noop().into_multi_sender(),
             spice_chunk_validator_sender: noop().into_sender(),
             spice_data_distributor_sender: noop().into_sender(),
             spice_core_writer_sender: noop().into_sender(),
@@ -594,7 +594,7 @@ pub fn setup_synchronous_shards_manager(
         <_>::clone(&chain_head),
         <_>::clone(&chain_header_head),
         Duration::hours(1),
-        DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON,
+        default_chunks_cache_height_horizon(),
     );
     SynchronousShardsManagerAdapter::new(shards_manager)
 }

@@ -225,7 +225,7 @@ impl GlobalContractsTestEnv {
         let boundary_accounts = create_account_ids(["account1"]).to_vec();
         let shard_layout = ShardLayout::multi_shard_custom(boundary_accounts, 1);
 
-        let runtime_config_store = RuntimeConfigStore::new(None);
+        let runtime_config_store = RuntimeConfigStore::new();
         let env = TestLoopBuilder::new()
             .validators(2, 2)
             .enable_rpc()
@@ -380,6 +380,7 @@ impl GlobalContractsTestEnv {
             account_id: account.clone(),
             method_name: "log_something".to_owned(),
             args: Vec::new().into(),
+            state_init: None,
         };
         let response = self.runtime_query(query);
         let QueryResponseKind::CallResult(call_result) = response.kind else { unreachable!() };

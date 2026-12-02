@@ -6,6 +6,7 @@ use crate::adapter::flat_store::{FlatStoreAdapter, FlatStoreUpdateAdapter};
 use crate::flat::BlockInfo;
 use crate::flat::delta::{BlockWithChangesInfo, CachedFlatStateChanges};
 use crate::flat::{FlatStorageReadyStatus, FlatStorageStatus};
+use crate::metrics::flat_state_metrics::FLAT_HEAD_HOLDS;
 use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
@@ -25,7 +26,7 @@ pub struct FlatStorage(pub(crate) Arc<RwLock<FlatStorageInner>>);
 // FlatStorage need to support concurrent access and be consistent if node crashes or restarts,
 // so we make sure to keep the following invariants in our implementation.
 // - `flat_head` is stored on disk. The value of flat_head in memory and on disk should always
-//   be consistent with the flat state stored in `DbCol::FlatState` on disk. This means, updates to
+//   be consistent with the flat state stored in `DBCol::FlatState` on disk. This means, updates to
 //   these values much be atomic from the outside.
 // - All changes and metadata in `deltas` are stored on disk. And if a block is accepted by chain
 //   then its changes must be stored on disk as well, if the block is a child of `flat_head`.
@@ -463,22 +464,22 @@ impl FlatStorage {
     }
 
     /// Clears all State key-value pairs from flat storage.
-    pub fn clear_state(
-        &self,
-        store_update: &mut FlatStoreUpdateAdapter,
-    ) -> Result<(), StorageError> {
+    pub fn clear_state(&self, store_update: &mut FlatStoreUpdateAdapter) {
         let guard = self.0.write();
         let shard_uid = guard.shard_uid;
         store_update.remove_all_values(shard_uid);
         store_update.remove_all_deltas(shard_uid);
         store_update.set_flat_storage_status(shard_uid, FlatStorageStatus::Empty);
         guard.update_delta_metrics();
-        Ok(())
     }
 
     pub(crate) fn get_head_hash(&self) -> CryptoHash {
         let guard = self.0.read();
         guard.flat_head.hash
+    }
+
+    pub(crate) fn get_head_height(&self) -> BlockHeight {
+        self.0.read().flat_head.height
     }
 
     pub(crate) fn shard_uid(&self) -> ShardUId {
@@ -502,7 +503,12 @@ pub struct FlatHeadHold(Arc<RwLock<FlatStorageInner>>);
 
 impl FlatHeadHold {
     fn new(inner: Arc<RwLock<FlatStorageInner>>) -> Self {
-        inner.write().move_head_hold_count += 1;
+        {
+            let mut guard = inner.write();
+            guard.move_head_hold_count += 1;
+            let shard_uid = guard.shard_uid.to_string();
+            FLAT_HEAD_HOLDS.with_label_values(&[&shard_uid]).inc();
+        }
         Self(inner)
     }
 }
@@ -515,6 +521,9 @@ impl Drop for FlatHeadHold {
             "FlatHeadHold dropped but hold count is already zero"
         );
         guard.move_head_hold_count -= 1;
+
+        let shard_uid = guard.shard_uid.to_string();
+        FLAT_HEAD_HOLDS.with_label_values(&[&shard_uid]).dec();
     }
 }
 

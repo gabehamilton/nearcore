@@ -36,25 +36,18 @@ deny = [
 skip = [
     # wasmer and wasmtime
     { name = "memoffset", version = "=0.6.5" },
-    { name = "memoffset", version = "=0.8.0" },
-    { name = "finite-wasm", version = "^0.5" },
 
     # wasm-tools
-    { name = "wasmparser", version = "=0.78.2" },
-    { name = "wasmparser", version = "=0.99.0" },
-    { name = "wasmparser", version = "=0.105.0" },
     { name = "wasmparser", version = "=0.228.0" },
     { name = "wasmparser", version = "=0.236.1" },
-    { name = "wasm-encoder", version = "=0.27.0" },
     { name = "wasm-encoder", version = "=0.236.0" },
     { name = "wasmprinter", version = "=0.2.57" },
     { name = "wasmprinter", version = "=0.236.1" },
 
-    # wasmer 0.17.x
-    { name = "target-lexicon", version = "^0.12.0" },
-
     # many crates haven't updated to syn 2.0 yet.
     { name = "syn", version = "=1.0.103" },
+    # borsh-derive moved to syn 3, while most crates are still on syn 2.
+    { name = "syn", version = "^2" },
     { name = "heck", version = "=0.4.0" },
 
     # ubiquituous dependencies that are prone to duplication due to frequent "breaking" releases.
@@ -69,8 +62,8 @@ skip = [
     { name = "rand_chacha", version = "<0.9" },
     { name = "getrandom", version = "^0.2" },
 
-    # criterion, rocksdb depend on this older version of the crate.
-    { name = "rustc-hash", version = "<2" },
+    # bindgen (build-dep of librocksdb-sys) pulls an older itertools.
+    { name = "itertools", version = "<0.14" },
 
     # Hashbrowns
     { name = "hashbrown", version = "0.12.0" },
@@ -96,7 +89,7 @@ skip = [
     # reed-solomon-erasure latest version
     { name = "parking_lot", version = "=0.11.2" },
     { name = "parking_lot_core", version = "=0.8.6" },
-    { name = "spin", version = "=0.9.8" },
+    { name = "spin", version = "=0.9.9" },
 
     # ecosystem migration to 2.0 is in early phases at the time of writing.
     { name = "thiserror", version = "<2.0" },
@@ -113,6 +106,11 @@ skip = [
     { name = "mio", version = "^0.8" },
     { name = "base64", version = "^0.21" },
 
+    # utoipa-swagger-ui 10 uses base64 0.23, and its build-dependency zip 9
+    # uses nix 0.31; the rest of the tree is on older versions.
+    { name = "base64", version = "^0.23" },
+    { name = "nix", version = "^0.31" },
+
     # object_store and rust-s3 still use reqwest 0.12 internally
     { name = "reqwest", version = "^0.12" },
     { name = "core-foundation", version = "^0.9" },
@@ -123,8 +121,6 @@ skip = [
     # rust-s3 brings in older versions of these via minidom/rxml/attohttpc
     { name = "quick-xml", version = "^0.32" },
     { name = "quick-xml", version = "^0.36" },
-    { name = "windows-registry", version = "^0.4" },
-    { name = "windows-strings", version = "^0.3" },
 
     # ring and rustls pull in untrusted 0.7; aws-lc-rs (and other newer crates)
     # pull in untrusted 0.9. Both are tiny and serve the same purpose; the
@@ -136,12 +132,17 @@ skip = [
     { name = "schemars", version = "^0.8" },
     { name = "schemars_derive", version = "^0.8" },
 
-    # Bolero depends on outdated versions of these
-    { name = "gimli", version = "=0.31.1" },
-    { name = "object", version = "=0.36.5" },
-
-    { name = "bytesize", version = "=1.1.0" },
     { name = "num-bigint", version = "=0.3.3" },
-    { name = "num-rational", version = "=0.3.2" },
-    { name = "regex-syntax", version = "=0.6.28" },
+
+    # p256 0.14 (RustCrypto elliptic-curve 0.14) moved to digest 0.11,
+    # signature 3 and rand_core 0.10; the rest of the ecosystem hasn't caught up yet.
+    { name = "block-buffer", version = "=0.10.2" },
+    { name = "cpufeatures", version = "=0.2.11" },
+    { name = "crypto-common", version = "=0.1.3" },
+    { name = "digest", version = "=0.10.7" },
+    { name = "getrandom", version = "=0.3.1" },
+    { name = "hmac", version = "=0.12.1" },
+    { name = "rand_core", version = "=0.9.3" },
+    { name = "sha2", version = "=0.10.6" },
+    { name = "signature", version = "=2.2.0" },
 ]

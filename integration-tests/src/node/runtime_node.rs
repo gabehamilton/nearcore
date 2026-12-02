@@ -41,32 +41,16 @@ impl RuntimeNode {
             epoch_length: genesis.config.epoch_length,
             runtime_config,
             cumulative_subsidized: Balance::ZERO,
+            block_height: 0,
         }));
         let gas_price = genesis.config.min_gas_price;
         RuntimeNode { signer, client, genesis, account_id: account_id.clone(), gas_price }
     }
 
     pub fn new_from_genesis(account_id: &AccountId, genesis: Genesis) -> Self {
-        let store = RuntimeConfigStore::new(None);
+        let store = RuntimeConfigStore::new();
         let config = RuntimeConfig::clone(store.get_config(genesis.config.protocol_version));
         Self::new_from_genesis_and_config(account_id, genesis, config)
-    }
-
-    /// Same as `RuntimeNode::new`, but allows to modify the RuntimeConfig.
-    pub fn new_with_modified_config(
-        account_id: &AccountId,
-        modify_config: impl FnOnce(&mut RuntimeConfig),
-    ) -> Self {
-        let mut genesis = Genesis::test(vec![alice_account(), bob_account(), carol_account()], 3);
-        add_test_contract(&mut genesis, &alice_account());
-        add_test_contract(&mut genesis, &bob_account());
-        add_test_contract(&mut genesis, &carol_account());
-
-        let store = RuntimeConfigStore::new(None);
-        let mut runtime_config =
-            RuntimeConfig::clone(store.get_config(genesis.config.protocol_version));
-        modify_config(&mut runtime_config);
-        Self::new_from_genesis_and_config(account_id, genesis, runtime_config)
     }
 
     pub fn free(account_id: &AccountId) -> Self {

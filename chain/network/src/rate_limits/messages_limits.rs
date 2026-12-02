@@ -103,7 +103,7 @@ impl Config {
 
     /// Returns a good preset of rate limit configuration valid for any type of node.
     pub fn standard_preset() -> Self {
-        // TODO(trisfald): make presets for other message types
+        use RateLimitedPeerMessageKey::*;
         let mut config = Self::default();
         // EpochSyncRequest is a very simple amplification attack vector, as it requires no arguments
         // and the response is large. So we rate limit it to 1 request per 30 seconds. In practice,
@@ -118,6 +118,80 @@ impl Config {
             RateLimitedPeerMessageKey::EpochSyncResponse,
             SingleMessageConfig::new(1, 1.0 / 30.0, None),
         );
+        // SyncRoutingTable carries forged-edge OOM potential. The sender side already throttles
+        // via routing_table_update_rate_limit (qps=1, burst=1) per peer, so 1 msg/s sustained
+        // with burst 10 accommodates legitimate sync (including reconnection bursts) while
+        // blocking sustained floods.
+        config.rate_limits.insert(
+            RateLimitedPeerMessageKey::SyncRoutingTable,
+            SingleMessageConfig::new(10, 1.0, None),
+        );
+
+        let basic_config = |messages_per_second: u32| -> SingleMessageConfig {
+            SingleMessageConfig::new(messages_per_second, messages_per_second as f32, None)
+        };
+
+        // 30k TPS
+        let txs_config = basic_config(30_000);
+        config.rate_limits.insert(Transaction, txs_config.clone());
+        config.rate_limits.insert(ForwardTx, txs_config.clone());
+        config.rate_limits.insert(TxStatusRequest, txs_config.clone());
+        config.rate_limits.insert(TxStatusResponse, txs_config);
+
+        let state_sync_config = basic_config(100);
+        config.rate_limits.insert(StatePartRequest, state_sync_config.clone());
+        config.rate_limits.insert(StateHeaderRequest, state_sync_config.clone());
+        config.rate_limits.insert(StateRequestAck, state_sync_config.clone());
+        config.rate_limits.insert(VersionedStateResponse, state_sync_config);
+
+        config.rate_limits.insert(BlockApproval, basic_config(2_000));
+
+        let chunk_endorsement_config = basic_config(20_000);
+        config.rate_limits.insert(ChunkEndorsement, chunk_endorsement_config.clone());
+        config.rate_limits.insert(SpiceChunkEndorsement, chunk_endorsement_config);
+
+        let partial_chunk_config = basic_config(5_000);
+        config.rate_limits.insert(PartialEncodedChunkRequest, partial_chunk_config.clone());
+        config.rate_limits.insert(PartialEncodedChunkResponse, partial_chunk_config.clone());
+        config.rate_limits.insert(VersionedPartialEncodedChunk, partial_chunk_config);
+
+        config.rate_limits.insert(PartialEncodedChunkForward, basic_config(1_000));
+
+        let block_config = basic_config(10);
+        config.rate_limits.insert(Block, block_config.clone());
+        config.rate_limits.insert(OptimisticBlock, block_config.clone());
+        config.rate_limits.insert(BlockRequest, block_config);
+
+        let header_sync_config = basic_config(100);
+        config.rate_limits.insert(BlockHeaders, header_sync_config.clone());
+        config.rate_limits.insert(BlockHeadersRequest, header_sync_config);
+
+        let witness_config = basic_config(1_000);
+        config.rate_limits.insert(ChunkStateWitnessAck, witness_config.clone());
+        config.rate_limits.insert(PartialEncodedStateWitness, witness_config.clone());
+        config.rate_limits.insert(PartialEncodedStateWitnessForward, witness_config);
+
+        let contract_deploys_config = basic_config(1_000);
+        config.rate_limits.insert(ChunkContractAccesses, contract_deploys_config.clone());
+        config.rate_limits.insert(ContractCodeRequest, contract_deploys_config.clone());
+        config.rate_limits.insert(ContractCodeResponse, contract_deploys_config.clone());
+        config.rate_limits.insert(PartialEncodedContractDeploys, contract_deploys_config.clone());
+        config.rate_limits.insert(SpiceChunkContractAccesses, contract_deploys_config.clone());
+        config.rate_limits.insert(SpiceContractCodeRequest, contract_deploys_config.clone());
+        config.rate_limits.insert(SpiceContractCodeResponse, contract_deploys_config);
+
+        let spice_partial_data_config = basic_config(1_000);
+        config.rate_limits.insert(SpicePartialData, spice_partial_data_config.clone());
+        config.rate_limits.insert(SpiceDataRequest, spice_partial_data_config);
+
+        let net_config = basic_config(10);
+        config.rate_limits.insert(PeersRequest, net_config.clone());
+        config.rate_limits.insert(PeersResponse, net_config.clone());
+        config.rate_limits.insert(SyncAccountsData, net_config.clone());
+        config.rate_limits.insert(SyncSnapshotHosts, net_config);
+
+        config.rate_limits.insert(RequestUpdateNonce, basic_config(100));
+
         config
     }
 
@@ -160,14 +234,11 @@ pub enum RateLimitedPeerMessageKey {
     Block,
     Transaction,
     SyncSnapshotHosts,
-    StateRequestHeader,
-    StateRequestPart,
     VersionedStateResponse,
     BlockApproval,
     ForwardTx,
     TxStatusRequest,
     TxStatusResponse,
-    StateResponse,
     PartialEncodedChunkRequest,
     PartialEncodedChunkResponse,
     VersionedPartialEncodedChunk,
@@ -185,10 +256,13 @@ pub enum RateLimitedPeerMessageKey {
     OptimisticBlock,
     SpicePartialData,
     SpiceChunkEndorsement,
-    SpicePartialDataRequest,
+    SpiceDataRequest,
     SpiceChunkContractAccesses,
     SpiceContractCodeRequest,
     SpiceContractCodeResponse,
+    StatePartRequest,
+    StateHeaderRequest,
+    StateRequestAck,
 }
 
 /// Given a `PeerMessage` returns a tuple containing the `RateLimitedPeerMessageKey`
@@ -232,7 +306,9 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T1MessageBody::VersionedChunkEndorsement(_) => Some((ChunkEndorsement, 1)),
                 T1MessageBody::SpicePartialData(_) => Some((SpicePartialData, 1)),
                 T1MessageBody::SpiceChunkEndorsement(_) => Some((SpiceChunkEndorsement, 1)),
-                T1MessageBody::SpicePartialDataRequest(_) => Some((SpicePartialDataRequest, 1)),
+                T1MessageBody::SpiceDataRequest(request) => {
+                    Some((SpiceDataRequest, request.token_cost()))
+                }
                 T1MessageBody::SpiceChunkContractAccesses(_) => {
                     Some((SpiceChunkContractAccesses, 1))
                 }
@@ -259,15 +335,16 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T2MessageBody::PartialEncodedContractDeploys(_) => {
                     Some((PartialEncodedContractDeploys, 1))
                 }
-                T2MessageBody::StatePartRequest(_) => None, // TODO
-                T2MessageBody::StateHeaderRequest(_) => None, // TODO
-                T2MessageBody::StateRequestAck(_) => None,  // TODO
+                T2MessageBody::StatePartRequest(_) => Some((StatePartRequest, 1)),
+                T2MessageBody::StateHeaderRequest(_) => Some((StateHeaderRequest, 1)),
+                T2MessageBody::StateRequestAck(_) => Some((StateRequestAck, 1)),
                 T2MessageBody::Ping(_) | T2MessageBody::Pong(_) => None,
             },
         },
         PeerMessage::SyncSnapshotHosts(_) => Some((SyncSnapshotHosts, 1)),
-        PeerMessage::StateRequestHeader(_, _) => Some((StateRequestHeader, 1)),
-        PeerMessage::StateRequestPart(_, _, _) => Some((StateRequestPart, 1)),
+        PeerMessage::StateRequestHeader(_, _) => Some((StateHeaderRequest, 1)),
+        PeerMessage::StateRequestPart(_, _, _) => Some((StatePartRequest, 1)),
+        PeerMessage::StateRequestAck(_) => Some((StateRequestAck, 1)),
         PeerMessage::VersionedStateResponse(_) => Some((VersionedStateResponse, 1)),
         PeerMessage::EpochSyncRequest => Some((EpochSyncRequest, 1)),
         PeerMessage::EpochSyncResponse(_) => Some((EpochSyncResponse, 1)),
@@ -284,7 +361,7 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network_protocol::{Disconnect, PeerMessage};
+    use crate::network_protocol::{Disconnect, PeerMessage, RoutingTableUpdate};
     use near_async::time::{Duration, FakeClock};
     use near_primitives::hash::CryptoHash;
 
@@ -420,14 +497,14 @@ mod tests {
         overrides.rate_limits.insert(BlockHeaders, None);
         overrides
             .rate_limits
-            .insert(StateRequestHeader, Some(SingleMessageConfig::new(5, 1.0, None)));
+            .insert(StateHeaderRequest, Some(SingleMessageConfig::new(5, 1.0, None)));
 
         config.apply_overrides(overrides);
         assert_eq!(config.rate_limits.len(), 3);
         assert_eq!(config.rate_limits.get(&Block), Some(&SingleMessageConfig::new(4, 1.0, None)));
         assert_eq!(config.rate_limits.get(&BlockHeaders), None);
         assert_eq!(
-            config.rate_limits.get(&StateRequestHeader),
+            config.rate_limits.get(&StateHeaderRequest),
             Some(&SingleMessageConfig::new(5, 1.0, None))
         );
     }
@@ -528,7 +605,7 @@ mod tests {
 
         let signer = create_test_signer("test_account");
         let prev_block_hash = CryptoHash::hash_bytes(b"prev_block");
-        let header = test_chunk_header(prev_block_hash, &signer, 0);
+        let header = test_chunk_header(prev_block_hash, &signer);
         let epoch_id = EpochId(CryptoHash::default());
 
         let v1 = PartialEncodedStateWitness::new(
@@ -539,8 +616,15 @@ mod tests {
             4,
             &signer,
         );
-        let v2 =
-            PartialEncodedStateWitnessV2::new(epoch_id, header, 0, b"data".to_vec(), 4, &signer);
+        let v2 = PartialEncodedStateWitnessV2::new(
+            epoch_id,
+            header,
+            CryptoHash::hash_bytes(b"prev_prev_block"),
+            0,
+            b"data".to_vec(),
+            4,
+            &signer,
+        );
         let versioned = VersionedPartialEncodedStateWitness::V2(v2);
 
         let mut rng = make_rng(0xbeef_1234);
@@ -577,5 +661,22 @@ mod tests {
             get_key_and_token_cost(&versioned_forward),
             "forward legacy/versioned wire must share the same rate-limit bucket",
         );
+    }
+
+    #[test]
+    fn test_sync_routing_table_rate_limit() {
+        let config = Config::standard_preset();
+        let clock = FakeClock::default();
+        let mut rate_limits = RateLimits::from_config(&config, clock.now());
+        let msg = PeerMessage::SyncRoutingTable(RoutingTableUpdate::default());
+        // Burst of 10 allowed, then refusal until next refill.
+        for _ in 0..10 {
+            assert!(rate_limits.is_allowed(&msg, clock.now()));
+        }
+        assert!(!rate_limits.is_allowed(&msg, clock.now()));
+        // After 1 second one token is refilled.
+        clock.advance(Duration::seconds(1));
+        assert!(rate_limits.is_allowed(&msg, clock.now()));
+        assert!(!rate_limits.is_allowed(&msg, clock.now()));
     }
 }

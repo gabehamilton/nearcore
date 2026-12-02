@@ -134,9 +134,11 @@ pub(crate) enum ActionType {
     DeleteAccount,
     DataReceipt,
     Delegate,
+    DelegateV2,
     DeployGlobalContract,
     UseGlobalContract,
     DeterministicStateInit,
+    UniversalStateInit,
     TransferToGasKey,
     WithdrawFromGasKey,
 }
@@ -195,7 +197,7 @@ impl ContractAccount {
 impl ContractAccountIterator {
     pub(crate) fn new(trie: Trie, filter: ContractAccountFilter) -> anyhow::Result<Self> {
         // TODO(shreyan): Change this function to use standard iterator API with seek/seek_prefix.
-        let mut trie_iter = trie.disk_iter()?;
+        let mut trie_iter = trie.disk_iter();
         // TODO(#8376): Consider changing the interface to TrieKey to make this easier.
         // `TrieKey::ContractCode` requires a valid `AccountId`, we use "xx"
         let key = TrieKey::ContractCode { account_id: "xx".parse()? }.to_vec();
@@ -362,9 +364,11 @@ fn map_action(action: &Action) -> ActionType {
         Action::DeleteKey(_) => ActionType::DeleteKey,
         Action::DeleteAccount(_) => ActionType::DeleteAccount,
         Action::Delegate(_) => ActionType::Delegate,
+        Action::DelegateV2(_) => ActionType::DelegateV2,
         Action::DeployGlobalContract(_) => ActionType::DeployGlobalContract,
         Action::UseGlobalContract(_) => ActionType::UseGlobalContract,
         Action::DeterministicStateInit(_) => ActionType::DeterministicStateInit,
+        Action::UniversalStateInit(_) => ActionType::UniversalStateInit,
         Action::TransferToGasKey(_) => ActionType::TransferToGasKey,
         Action::WithdrawFromGasKey(_) => ActionType::WithdrawFromGasKey,
     }
@@ -498,7 +502,7 @@ mod tests {
     use near_primitives::receipt::{ActionReceipt, Receipt, ReceiptEnum, ReceiptV0};
     use near_primitives::transaction::{
         Action, CreateAccountAction, DeployContractAction, ExecutionMetadata, ExecutionOutcome,
-        ExecutionOutcomeWithProof, ExecutionStatus, FunctionCallAction, TransferAction,
+        ExecutionOutcomeWithProof, ExecutionStatus, TransferAction,
     };
     use near_primitives::trie_key::TrieKey;
     use near_primitives::types::Gas;
@@ -577,12 +581,7 @@ mod tests {
         let fn_call_receipt = create_receipt_with_actions(
             "alice.near",
             "bob.near",
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "foo".to_owned(),
-                args: vec![],
-                gas: Gas::from_gas(1000),
-                deposit: Balance::ZERO,
-            }))],
+            vec![Action::function_call("foo", vec![], Gas::from_gas(1000))],
         );
 
         // This is the receipt spawned, with the actions triggered by the

@@ -12,14 +12,22 @@ use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::instrumentation::all_actor_instrumentations_view;
 use near_async::messaging::{AsyncSendError, AsyncSender, CanSend, CanSendAsync, Sender};
 use near_async::time::{Clock, Duration};
-use near_chain_configs::{ClientConfig, GenesisConfig, ProtocolConfigView};
+use near_chain_configs::{AdversarialMode, ClientConfig, GenesisConfig, ProtocolConfigView};
 use near_client::{
     DebugStatus, GetBlock, GetBlockProof, GetBlockProofResponse, GetChunk, GetChunkExtraExists,
-    GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse, GetGasPrice,
-    GetMaintenanceWindows, GetNetworkInfo, GetNextLightClientBlock, GetProtocolConfig, GetReceipt,
-    GetReceiptToTx, GetReceiptToTxResponse, GetStateChanges, GetStateChangesInBlock,
-    GetValidatorInfo, GetValidatorOrdered, ProcessTxRequest, ProcessTxResponse,
-    Query as ClientQuery, QueryError, Status, StatusResponse, TxStatus, TxStatusError,
+    GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse,
+    GetExecutionOutcomesForBlock, GetGasPrice, GetMaintenanceWindows, GetNetworkInfo,
+    GetNextLightClientBlock, GetProcessedReceiptIds, GetProtocolConfig, GetReceipt, GetReceiptToTx,
+    GetReceiptToTxResponse, GetStateChanges, GetStateChangesInBlock,
+    GetStateChangesWithCauseInBlockForTrackedShards, GetValidatorInfo, GetValidatorOrdered,
+    ProcessTxRequest, ProcessTxResponse, Query as ClientQuery, QueryError, Status, StatusResponse,
+    TxStatus, TxStatusError, TxStatusOutcome,
+};
+#[cfg(feature = "protocol_feature_spice")]
+use near_client::{
+    GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
+    GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError,
+    GetLightClientStateProof, GetLightClientStateProofResponse,
 };
 use near_client_primitives::debug::{
     DebugBlockStatusQuery, DebugBlocksStartingMode, DebugStatusResponse,
@@ -27,9 +35,9 @@ use near_client_primitives::debug::{
 use near_client_primitives::types::{
     BlockNotificationMessage, GetBlockError, GetBlockProofError, GetChunkError,
     GetClientConfigError, GetExecutionOutcomeError, GetGasPriceError, GetMaintenanceWindowsError,
-    GetNextLightClientBlockError, GetProtocolConfigError, GetReceiptError, GetReceiptToTxError,
-    GetSplitStorageInfo, GetSplitStorageInfoError, GetStateChangesError, GetValidatorInfoError,
-    NetworkInfoResponse, StatusError,
+    GetNextLightClientBlockError, GetProcessedReceiptIdsError, GetProtocolConfigError,
+    GetReceiptError, GetReceiptToTxError, GetSplitStorageInfo, GetSplitStorageInfoError,
+    GetStateChangesError, GetValidatorInfoError, NetworkInfoResponse, StatusError,
 };
 pub use near_jsonrpc_client_internal as client;
 use near_jsonrpc_client_internal::SHARDED_RPC_COORDINATOR_HEADER;
@@ -57,7 +65,8 @@ use near_jsonrpc_primitives::types::split_storage::{
     RpcSplitStorageInfoRequest, RpcSplitStorageInfoResponse,
 };
 use near_jsonrpc_primitives::types::transactions::{
-    RpcSendTransactionRequest, RpcTransactionError, RpcTransactionResponse,
+    RpcSendTransactionEnvelopeRequest, RpcTransactionError, RpcTransactionResponse,
+    TimeoutErrorCause, TransactionInfo,
 };
 use near_jsonrpc_primitives::types::view_access_key::{
     RpcViewAccessKeyError, RpcViewAccessKeyRequest, RpcViewAccessKeyResponse,
@@ -81,19 +90,23 @@ use near_network::debug::GetDebugStatus;
 use near_network::tcp::{self, ListenerAddr};
 use near_o11y::metrics::{Encoder, TextEncoder, prometheus};
 use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
+use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
+use near_primitives::receipt::ProcessedReceiptMetadata;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::sharding::ChunkHash;
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{
-    AccountId, BlockId, BlockReference, EpochId, ShardId, TransactionOrReceiptId,
+    AccountId, BlockHeight, BlockId, BlockReference, EpochId, ShardId, TransactionOrReceiptId,
 };
+#[cfg(feature = "protocol_feature_spice")]
+use near_primitives::views::ChunkExecutionProofView;
 use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{
-    BlockView, ChunkView, EpochValidatorInfo, GasPriceView, LightClientBlockView,
-    MaintenanceWindowsView, QueryRequest, QueryResponse, ReceiptView, SplitStorageInfoView,
-    StateChangeKindView, StateChangesKindsView, StateChangesRequestView, StateChangesView,
-    TxExecutionStatus, TxStatusView,
+    BlockView, ChunkView, EpochValidatorInfo, ExecutionOutcomeWithIdView, GasPriceView,
+    LightClientBlockView, MaintenanceWindowsView, QueryRequest, QueryResponse, ReceiptView,
+    SplitStorageInfoView, StateChangeKindView, StateChangesKindsView, StateChangesRequestView,
+    StateChangesView, TxExecutionStatus,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -101,17 +114,20 @@ use sharded_rpc::{
     BlockHint, CoordinatorRequestStrategy, NodeRequestAssignment, RequestSource, RpcNodeHandle,
     ShardHint, ShardedRpcPool,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod api;
+mod indexer;
 mod metrics;
 pub mod sharded_rpc;
 
@@ -163,6 +179,10 @@ pub struct ShardedRpcNodeConfig {
     pub tracked_shards: Vec<ShardId>,
 }
 
+fn default_indexer_max_concurrent_requests() -> usize {
+    1
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct RpcConfig {
     pub addr: tcp::ListenerAddr,
@@ -176,6 +196,12 @@ pub struct RpcConfig {
     // We disable it by default, as some of those endpoints might be quite CPU heavy.
     #[serde(default = "default_enable_debug_rpc")]
     pub enable_debug_rpc: bool,
+    /// Enables the experimental indexer block endpoint.
+    #[serde(default)]
+    pub enable_indexer_rpc: bool,
+    /// Maximum concurrent indexer block requests.
+    #[serde(default = "default_indexer_max_concurrent_requests")]
+    pub indexer_max_concurrent_requests: usize,
     // For node developers only: if specified, the HTML files used to serve the debug pages will
     // be read from this directory, instead of the contents compiled into the binary. This allows
     // for quick iterative development.
@@ -193,6 +219,8 @@ impl Default for RpcConfig {
             polling_config: Default::default(),
             limits_config: Default::default(),
             enable_debug_rpc: false,
+            enable_indexer_rpc: false,
+            indexer_max_concurrent_requests: default_indexer_max_concurrent_requests(),
             experimental_debug_pages_src_path: None,
             sharded_rpc: None,
         }
@@ -347,11 +375,18 @@ impl near_jsonrpc_primitives::types::transactions::RpcTransactionError {
     pub fn from_network_client_responses(resp: ProcessTxResponse) -> Self {
         match resp {
             ProcessTxResponse::InvalidTx(context) => Self::InvalidTransaction { context },
-            ProcessTxResponse::NoResponse => Self::TimeoutError,
-            ProcessTxResponse::DoesNotTrackShard | ProcessTxResponse::RequestRouted => {
-                Self::DoesNotTrackShard
+            ProcessTxResponse::InternalError(debug_info) => Self::InternalError { debug_info },
+            ProcessTxResponse::Dropped => Self::InternalError {
+                debug_info: "the node dropped the transaction without a response".to_string(),
+            },
+            ProcessTxResponse::DoesNotTrackShard => Self::DoesNotTrackShard,
+            // ValidTx / RequestRouted are successes so this path should not be
+            // reachable. Return internal error to avoid panicking.
+            response @ (ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted) => {
+                Self::InternalError {
+                    debug_info: format!("unexpected success response: {response:?}"),
+                }
             }
-            internal_error => Self::InternalError { debug_info: format!("{:?}", internal_error) },
         }
     }
 }
@@ -431,8 +466,7 @@ pub struct ClientSenderForRpc(
     AsyncSender<SpanWrapped<GetClientConfig>, Result<ClientConfig, GetClientConfigError>>,
     AsyncSender<SpanWrapped<GetNetworkInfo>, Result<NetworkInfoResponse, String>>,
     AsyncSender<SpanWrapped<Status>, Result<StatusResponse, StatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
-    #[cfg(feature = "test_features")]
+    Sender<near_client::NetworkAdversarialMessage>,
     AsyncSender<near_client::NetworkAdversarialMessage, Option<u64>>,
     #[cfg(feature = "sandbox")]
     AsyncSender<
@@ -446,6 +480,21 @@ pub struct ViewClientSenderForRpc(
     AsyncSender<GetBlock, Result<BlockView, GetBlockError>>,
     AsyncSender<GetBlockProof, Result<GetBlockProofResponse, GetBlockProofError>>,
     AsyncSender<GetChunk, Result<ChunkView, GetChunkError>>,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientChunkExecutionProof,
+        Result<ChunkExecutionProofView, GetLightClientProofError>,
+    >,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientExecutionOutcomeProof,
+        Result<GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError>,
+    >,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientStateProof,
+        Result<GetLightClientStateProofResponse, GetLightClientProofError>,
+    >,
     AsyncSender<GetExecutionOutcome, Result<GetExecutionOutcomeResponse, GetExecutionOutcomeError>>,
     AsyncSender<GetGasPrice, Result<GasPriceView, GetGasPriceError>>,
     AsyncSender<GetMaintenanceWindows, Result<MaintenanceWindowsView, GetMaintenanceWindowsError>>,
@@ -454,6 +503,18 @@ pub struct ViewClientSenderForRpc(
         Result<Option<Arc<LightClientBlockView>>, GetNextLightClientBlockError>,
     >,
     AsyncSender<GetProtocolConfig, Result<ProtocolConfigView, GetProtocolConfigError>>,
+    AsyncSender<
+        GetExecutionOutcomesForBlock,
+        Result<HashMap<ShardId, Vec<ExecutionOutcomeWithIdView>>, String>,
+    >,
+    AsyncSender<
+        GetProcessedReceiptIds,
+        Result<Vec<ProcessedReceiptMetadata>, GetProcessedReceiptIdsError>,
+    >,
+    AsyncSender<
+        GetStateChangesWithCauseInBlockForTrackedShards,
+        Result<HashMap<ShardId, StateChangesView>, GetStateChangesError>,
+    >,
     AsyncSender<GetReceipt, Result<Option<ReceiptView>, GetReceiptError>>,
     AsyncSender<GetReceiptToTx, Result<GetReceiptToTxResponse, GetReceiptToTxError>>,
     AsyncSender<GetSplitStorageInfo, Result<SplitStorageInfoView, GetSplitStorageInfoError>>,
@@ -463,28 +524,49 @@ pub struct ViewClientSenderForRpc(
     AsyncSender<GetValidatorInfo, Result<EpochValidatorInfo, GetValidatorInfoError>>,
     AsyncSender<GetValidatorOrdered, Result<Vec<ValidatorStakeView>, GetValidatorInfoError>>,
     AsyncSender<ClientQuery, Result<QueryResponse, QueryError>>,
-    AsyncSender<TxStatus, Result<TxStatusView, TxStatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
+    AsyncSender<TxStatus, Result<TxStatusOutcome, TxStatusError>>,
+    Sender<near_client::NetworkAdversarialMessage>,
 );
 
-#[cfg(feature = "test_features")]
 #[derive(Clone, near_async::MultiSend, near_async::MultiSenderFrom)]
 pub struct GCSenderForRpc(AsyncSender<near_client::gc_actor::NetworkAdversarialMessage, ()>);
 
 #[derive(Clone, near_async::MultiSend, near_async::MultiSenderFrom)]
 pub struct PeerManagerSenderForRpc(AsyncSender<GetDebugStatus, near_network::debug::DebugStatus>);
 
+/// The transaction `tx_status_fetch` waits for.
+enum TransactionToWaitFor {
+    /// A transaction or an inclusion of an external call, known by its id.
+    Known(Box<TransactionInfo>),
+    /// An external call known by its hash without its state init, sent when the head was at
+    /// `sent_at`. It is waited on this way until an inclusion of it is found.
+    ExternalCall { call: Box<TransactionInfo>, sent_at: BlockHeight },
+}
+
+/// The inclusion of the external call that `status` reports, asked about by its hash as `asked`.
+fn reported_inclusion(asked: &TransactionInfo, status: &RpcTransactionResponse) -> TransactionInfo {
+    let (_, sender_account_id) = asked.to_tx_hash_and_account();
+    // Only `send_tx` waits on an external call by its hash, and it asks for no receipts.
+    let Some(outcome) = status.final_execution_outcome.clone() else {
+        return asked.clone();
+    };
+    let tx_hash = outcome.into_outcome().transaction_outcome.id;
+    TransactionInfo::TransactionId { tx_hash, sender_account_id: sender_account_id.clone() }
+}
+
 struct JsonRpcHandler {
+    indexer_requests: Semaphore,
     clock: Clock,
     client_sender: ClientSenderForRpc,
     view_client_sender: ViewClientSenderForRpc,
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
-    #[cfg(feature = "test_features")]
     gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     polling_config: RpcPollingConfig,
     genesis_config: GenesisConfig,
     enable_debug_rpc: bool,
+    enable_indexer_rpc: bool,
     debug_pages_src_path: Option<PathBuf>,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
@@ -586,6 +668,8 @@ impl JsonRpcHandler {
         }
     }
 
+    // The `Err` variant hands the unrecognized request back to the caller.
+    #[allow(clippy::result_large_err)]
     async fn process_basic_requests_internal(
         &self,
         request: Request,
@@ -606,7 +690,7 @@ impl JsonRpcHandler {
             }
             "broadcast_tx_async" => {
                 process_method_call(request, |params| async {
-                    let tx = self.send_tx_async(params).to_string();
+                    let tx = self.send_tx_async(params).map(|id| id.to_string());
                     Result::<_, std::convert::Infallible>::Ok(tx)
                 })
                 .await
@@ -661,7 +745,14 @@ impl JsonRpcHandler {
             "send_tx" => process_method_call(request, |params| self.send_tx(params)).await,
             "status" => process_method_call(request, |_params: ()| self.status()).await,
             "tx" => {
-                process_method_call(request, |params| self.tx_status_common(params, false)).await
+                process_method_call(request, |params| self.tx_status_common(params, false, "tx"))
+                    .await
+            }
+            "tx_status" => {
+                process_method_call(request, |params| {
+                    self.tx_status_common(params, true, "tx_status")
+                })
+                .await
             }
             "validators" => process_method_call(request, |params| self.validators(params)).await,
             "client_config" => {
@@ -753,8 +844,32 @@ impl JsonRpcHandler {
             "EXPERIMENTAL_light_client_block_proof" => {
                 process_method_call(request, |params| self.light_client_block_proof(params)).await
             }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_chunk_execution_proof" => {
+                process_method_call(request, |params| {
+                    self.light_client_chunk_execution_proof(params)
+                })
+                .await
+            }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_execution_outcome_proof" => {
+                process_method_call(request, |params| {
+                    self.light_client_execution_outcome_proof(params)
+                })
+                .await
+            }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_state_proof" => {
+                process_method_call(request, |params| self.light_client_state_proof(params)).await
+            }
             "EXPERIMENTAL_protocol_config" => {
                 process_method_call(request, |params| self.protocol_config(params)).await
+            }
+            "EXPERIMENTAL_indexer_block" if self.enable_indexer_rpc => {
+                process_method_call(request, |params| self.indexer_block(params)).await
             }
             "EXPERIMENTAL_receipt" => {
                 process_sharded_method_call(
@@ -769,7 +884,10 @@ impl JsonRpcHandler {
                 process_method_call(request, |params| self.receipt_to_tx(params)).await
             }
             "EXPERIMENTAL_tx_status" => {
-                process_method_call(request, |params| self.tx_status_common(params, true)).await
+                process_method_call(request, |params| {
+                    self.tx_status_common(params, true, "EXPERIMENTAL_tx_status")
+                })
+                .await
             }
             "EXPERIMENTAL_validators_ordered" => {
                 process_method_call(request, |params| self.validators_ordered(params)).await
@@ -791,25 +909,19 @@ impl JsonRpcHandler {
 
     /// Handles adversarial requests if they are enabled.
     ///
-    /// Adversarial requests are only enabled when `test_features` Cargo feature
-    /// is turned on.  If the request has not been recognized as an adversarial
-    /// request, returns `Err(request)` so that caller can continue handling the
-    /// request.  Otherwise returns `Ok(response)` where `response` is the
+    /// Returns `Err(request)` when `adversarial_mode` is not `Rpc` or the
+    /// method is not an `adv_*` method, so that caller can continue handling
+    /// the request.  Otherwise returns `Ok(response)` where `response` is the
     /// result of handling the request.
-    #[cfg(not(feature = "test_features"))]
-    #[allow(clippy::unused_async)]
+    // The `Err` variant hands the unrecognized request back to the caller.
+    #[allow(clippy::result_large_err)]
     async fn process_adversarial_request_internal(
         &self,
         request: Request,
     ) -> Result<Result<Value, RpcError>, Request> {
-        Err(request)
-    }
-
-    #[cfg(feature = "test_features")]
-    async fn process_adversarial_request_internal(
-        &self,
-        request: Request,
-    ) -> Result<Result<Value, RpcError>, Request> {
+        if self.adversarial_mode != AdversarialMode::Rpc {
+            return Err(request);
+        }
         Ok(match request.method.as_ref() {
             "adv_disable_header_sync" => self.adv_disable_header_sync(request.params),
             "adv_disable_doomslug" => self.adv_disable_doomslug(request.params),
@@ -859,15 +971,15 @@ impl JsonRpcHandler {
         self.peer_manager_sender.send_async(msg).await.map_err(RpcFrom::rpc_from)
     }
 
-    fn send_tx_async(&self, request_data: RpcSendTransactionRequest) -> CryptoHash {
-        let tx = request_data.signed_transaction;
-        let hash = tx.get_hash();
+    fn send_tx_async(&self, request_data: RpcSendTransactionEnvelopeRequest) -> Option<CryptoHash> {
+        let tx = request_data.transaction;
+        let id = tx.outcome_id_before_inclusion();
         self.process_tx_sender.send(ProcessTxRequest {
             transaction: tx,
             is_forwarded: false,
             check_only: false, // if we set true here it will not actually send the transaction
         });
-        hash
+        id
     }
 
     async fn tx_exists(
@@ -875,48 +987,60 @@ impl JsonRpcHandler {
         tx_hash: CryptoHash,
         signer_account_id: &AccountId,
     ) -> Result<bool, near_jsonrpc_primitives::types::transactions::RpcTransactionError> {
-        self.clock.timeout(self.polling_config.polling_timeout, async {
-            // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
-            let mut new_block_watcher = self.block_notification_watcher.clone();
-            new_block_watcher.mark_unchanged();
+        let mut last_error: Option<RpcTransactionError> = None;
+        self.clock
+            .timeout(self.polling_config.polling_timeout, async {
+                // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
+                let mut new_block_watcher = self.block_notification_watcher.clone();
+                new_block_watcher.mark_unchanged();
 
-            loop {
-                // TODO(optimization): Introduce a view_client method to only get transaction
-                // status without the information about execution outcomes.
-                match self.view_client_send(
-                    TxStatus {
+                loop {
+                    // TODO(optimization): Introduce a view_client method to only get transaction
+                    // status without the information about execution outcomes.
+                    let signer_account_id = signer_account_id.clone();
+                    let request = TxStatus {
                         tx_hash,
-                        signer_account_id: signer_account_id.clone(),
+                        signer_account_id,
                         fetch_receipt: false,
-                    })
-                    .await
-                {
-                    Ok(status) => {
-                        if let Some(_) = status.execution_outcome {
+                        external_call_sent_at: None,
+                    };
+                    let tx_status = self.view_client_send(request).await;
+                    match tx_status {
+                        // Observed with an execution outcome: the transaction exists.
+                        Ok(TxStatusOutcome::Observed(view)) if view.execution_outcome.is_some() => {
                             return Ok(true);
                         }
+                        // Observed but no outcome yet: keep polling.
+                        Ok(TxStatusOutcome::Observed(_)) => {}
+                        // Shard not tracked; the query was forwarded: keep polling.
+                        Ok(TxStatusOutcome::DoesNotTrackShard { .. }) => {}
+                        // Tracked shard, transaction not found: it does not exist.
+                        Ok(TxStatusOutcome::NotObserved) => return Ok(false),
+                        Err(err) => last_error = Some(err),
                     }
-                    Err(near_jsonrpc_primitives::types::transactions::RpcTransactionError::UnknownTransaction {
-                        ..
-                    }) => {
-                        return Ok(false);
-                    }
-                    _ => {}
+                    new_block_watcher.changed().await.map_err(|_| {
+                        RpcTransactionError::InternalError {
+                            debug_info: "block notification channel closed".to_string(),
+                        }
+                    })?;
                 }
-                new_block_watcher.changed().await.map_err(|_| RpcTransactionError::InternalError { debug_info: "Block notification channel closed".to_string() })?;
-            }
-        })
-        .await
-        .map_err(|_| {
-            metrics::RPC_TIMEOUT_TOTAL.inc();
-            tracing::warn!(
-                target: "jsonrpc",
-                ?tx_hash,
-                ?signer_account_id,
-                "timeout: tx_exists method"
-            );
-            near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError
-        })?
+            })
+            .await
+            .map_err(|_| {
+                metrics::RPC_TIMEOUT_TOTAL.inc();
+                tracing::warn!(
+                    target: "jsonrpc",
+                    ?tx_hash,
+                    ?signer_account_id,
+                    ?last_error,
+                    "timeout: tx_exists method"
+                );
+                let debug_info = format!("tx_exists timeout, last error: {:?}", last_error);
+                let cause = TimeoutErrorCause::Error { debug_info };
+                near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError(
+                    Some(cause),
+                )
+            })?
     }
 
     /// Return status of the given transaction
@@ -924,84 +1048,194 @@ impl JsonRpcHandler {
     /// `finality` forces the execution to wait until the desired finality level is reached
     async fn tx_status_fetch(
         &self,
-        tx_info: near_jsonrpc_primitives::types::transactions::TransactionInfo,
+        mut transaction: TransactionToWaitFor,
         finality: near_primitives::views::TxExecutionStatus,
         fetch_receipt: bool,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        let (tx_hash, account_id) = tx_info.to_tx_hash_and_account();
-        let mut tx_status_result =
-            Err(near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError);
-        self.clock.timeout(self.polling_config.polling_timeout, async {
+        // If the request times out before any poll completes we report that we never got a
+        // usable status; each poll that keeps us waiting replaces this with a better cause.
+        let mut timeout_error_cause = TimeoutErrorCause::default();
+        // The transaction the last poll checked, reported on timeout.
+        let mut tx_info = match &transaction {
+            TransactionToWaitFor::Known(tx_info)
+            | TransactionToWaitFor::ExternalCall { call: tx_info, .. } => {
+                TransactionInfo::clone(tx_info)
+            }
+        };
+
+        let poll_tx_status = async {
             // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
             let mut new_block_watcher = self.block_notification_watcher.clone();
             new_block_watcher.mark_unchanged();
 
             loop {
-                tx_status_result = self.view_client_send( TxStatus {
-                    tx_hash,
-                    signer_account_id: account_id.clone(),
-                    fetch_receipt,
-                })
-                .await;
-                match tx_status_result.clone() {
-                    Ok(result) => {
-                        if tx_execution_status_meets_expectations(&finality, &result.status) {
-                            break Ok(result.into())
-                        }
-                        // else: No such transaction recorded on chain yet
-                    },
-                    Err(err @ near_jsonrpc_primitives::types::transactions::RpcTransactionError::UnknownTransaction {
-                        ..
-                    }) => {
-                        if let Some(tx) = tx_info.to_signed_tx() {
-                            if let Ok(ProcessTxResponse::InvalidTx(context)) =
-                                self.send_tx_internal(tx.clone(), true).await
-                            {
-                                break Err(
-                                    near_jsonrpc_primitives::types::transactions::RpcTransactionError::InvalidTransaction {
-                                        context
-                                    }
-                                );
-                            }
-                        }
-                        if finality == TxExecutionStatus::None {
-                            break Err(err);
-                        }
-                    }
-                    Err(err) => break Err(err),
+                let external_call_sent_at = match &transaction {
+                    TransactionToWaitFor::ExternalCall { sent_at, .. } => Some(*sent_at),
+                    TransactionToWaitFor::Known(_) => None,
+                };
+                match self
+                    .tx_status_fetch_single(
+                        &tx_info,
+                        &finality,
+                        fetch_receipt,
+                        external_call_sent_at,
+                    )
+                    .await
+                {
+                    ControlFlow::Break(outcome) => return outcome,
+                    ControlFlow::Continue(cause) => timeout_error_cause = cause,
                 }
-                new_block_watcher.changed().await.map_err(|_| RpcTransactionError::InternalError { debug_info: "Block notification channel closed".to_string() })?;
+                // Once an inclusion of an external call is found, wait on it by its id.
+                if let (Some(_), TimeoutErrorCause::Pending { status }) =
+                    (external_call_sent_at, &timeout_error_cause)
+                {
+                    tx_info = reported_inclusion(&tx_info, status);
+                    transaction = TransactionToWaitFor::Known(Box::new(tx_info.clone()));
+                }
+                // A node without the shard cannot find the call's inclusion, so waiting could only
+                // time out. TODO(ecc): ask a node that tracks the shard.
+                if external_call_sent_at.is_some()
+                    && matches!(timeout_error_cause, TimeoutErrorCause::DoesNotTrackShard { .. })
+                {
+                    let cause = std::mem::take(&mut timeout_error_cause);
+                    return self.tx_status_on_timeout(&tx_info, fetch_receipt, cause);
+                }
+                new_block_watcher.changed().await.map_err(|_| {
+                    RpcTransactionError::InternalError {
+                        debug_info: "block notification channel closed".to_string(),
+                    }
+                })?;
             }
-        })
-        .await
-        .map_err(|_| {
-            metrics::RPC_TIMEOUT_TOTAL.inc();
-            tracing::warn!(
-                target: "jsonrpc",
-                ?tx_info,
-                ?fetch_receipt,
-                ?tx_status_result,
-                timeout = ?self.polling_config.polling_timeout,
-                "timeout: tx_status_fetch method"
-            );
-            near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError
-        })?
+        };
+
+        // The polling loop returns on its own once it reaches the requested finality or hits a
+        // definitive error; only a timeout falls through to `unwrap_or_else`.
+        self.clock
+            .timeout(self.polling_config.polling_timeout, poll_tx_status)
+            .await
+            .unwrap_or_else(|_| {
+                self.tx_status_on_timeout(&tx_info, fetch_receipt, timeout_error_cause)
+            })
+    }
+
+    /// The height of this node's chain head.
+    async fn chain_head_height(&self) -> Result<BlockHeight, RpcTransactionError> {
+        let internal_error =
+            |error: String| RpcTransactionError::InternalError { debug_info: error };
+        let block = self
+            .view_client_sender
+            .send_async(GetBlock(BlockReference::latest()))
+            .await
+            .map_err(|error| internal_error(error.to_string()))?
+            .map_err(|error| internal_error(error.to_string()))?;
+        Ok(block.header.height)
+    }
+
+    /// Runs a single `TxStatus` check for the `poll_tx_status` loop.
+    ///
+    /// Returns `ControlFlow::Break` with the final response/error once the
+    /// transaction reaches the requested `finality` or hits a definitive error.
+    ///
+    /// Returns `ControlFlow::Continue` with the cause to report if the request
+    /// ultimately times out.
+    async fn tx_status_fetch_single(
+        &self,
+        tx_info: &TransactionInfo,
+        finality: &TxExecutionStatus,
+        fetch_receipt: bool,
+        external_call_sent_at: Option<BlockHeight>,
+    ) -> ControlFlow<Result<RpcTransactionResponse, RpcTransactionError>, TimeoutErrorCause> {
+        let (tx_hash, account_id) = tx_info.to_tx_hash_and_account();
+        let signer_account_id = account_id.clone();
+        let request = TxStatus { tx_hash, signer_account_id, fetch_receipt, external_call_sent_at };
+        match self.view_client_send(request).await {
+            // The node tracks the shard and observed the transaction. Stop once it reaches
+            // the requested finality; otherwise keep polling, remembering how far it got.
+            Ok(TxStatusOutcome::Observed(view)) => {
+                if tx_execution_status_meets_expectations(finality, &view.status) {
+                    ControlFlow::Break(Ok((*view).into()))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::Pending {
+                        status: Box::new((*view).into()),
+                    })
+                }
+            }
+            // Tracked shard, transaction not on chain. Fail fast if we can prove it invalid;
+            // `wait_until: NONE` reports it unknown immediately, otherwise we keep waiting.
+            Ok(TxStatusOutcome::NotObserved) => {
+                if let Err(context) = self.detect_invalid_tx(tx_info).await {
+                    return ControlFlow::Break(Err(RpcTransactionError::InvalidTransaction {
+                        context,
+                    }));
+                }
+                if *finality == TxExecutionStatus::None {
+                    ControlFlow::Break(Err(RpcTransactionError::UnknownTransaction {
+                        requested_transaction_hash: tx_hash,
+                    }))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::NotObserved)
+                }
+            }
+            // We don't track the shard; the view client forwarded the query. `wait_until:
+            // NONE` says so immediately; otherwise wait for the forwarded answer and, if it
+            // never arrives, time out with the shard recorded.
+            Ok(TxStatusOutcome::DoesNotTrackShard { shard_id }) => {
+                if *finality == TxExecutionStatus::None {
+                    ControlFlow::Break(Err(RpcTransactionError::DoesNotTrackShard))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::DoesNotTrackShard { shard_id })
+                }
+            }
+            // Any other error is terminal; surface it directly rather than waiting.
+            Err(err) => ControlFlow::Break(Err(err)),
+        }
+    }
+
+    fn tx_status_on_timeout(
+        &self,
+        tx_info: &TransactionInfo,
+        fetch_receipt: bool,
+        cause: TimeoutErrorCause,
+    ) -> Result<RpcTransactionResponse, RpcTransactionError> {
+        metrics::RPC_TIMEOUT_TOTAL.inc();
+        tracing::warn!(
+            target: "jsonrpc",
+            ?tx_info,
+            ?fetch_receipt,
+            ?cause,
+            timeout = ?self.polling_config.polling_timeout,
+            "timeout: tx_status_fetch method"
+        );
+        Err(RpcTransactionError::TimeoutError(Some(cause)))
+    }
+
+    /// Detects an invalid transaction when we were handed the full signed transaction (rather
+    /// than just its hash), so the caller can fail fast instead of polling for one that will
+    /// never appear on chain. Returns `Err(context)` when the transaction is known to be
+    /// invalid, or `Ok(())` when it is valid or we cannot check it (we only have its hash).
+    async fn detect_invalid_tx(&self, tx_info: &TransactionInfo) -> Result<(), InvalidTxError> {
+        let Some(tx) = tx_info.to_signed_tx() else { return Ok(()) };
+        match self.send_tx_internal(tx.clone().into(), true).await {
+            Ok(ProcessTxResponse::InvalidTx(context)) => Err(context),
+            _ => Ok(()),
+        }
     }
 
     /// Send a transaction idempotently (subsequent send of the same transaction will not cause
     /// any new side-effects and the result will be the same unless we garbage collected it
-    /// already).
+    /// already). An ECC has no nonce to tell a repeat by, so only the pool of a chunk producer
+    /// for the contract's shard drops a copy of it, for as long as the first one is still pooled.
+    /// Any other node forwards every repeat.
     async fn send_tx_internal(
         &self,
-        tx: SignedTransaction,
+        tx: TransactionEnvelope,
         check_only: bool,
-    ) -> Result<ProcessTxResponse, near_jsonrpc_primitives::types::transactions::RpcTransactionError>
-    {
+    ) -> Result<ProcessTxResponse, RpcTransactionError> {
         let tx_hash = tx.get_hash();
-        let signer_account_id = tx.transaction.signer_id().clone();
+        let signer_account_id = tx.as_signed().map(|tx| tx.transaction.signer_id().clone());
         let response = self
             .process_tx_sender
             .send_async(ProcessTxRequest { transaction: tx, is_forwarded: false, check_only })
@@ -1010,12 +1244,11 @@ impl JsonRpcHandler {
 
         // If we receive InvalidNonce error, it might be the case that the transaction was
         // resubmitted, and we should check if that is the case and return ValidTx response to
-        // maintain idempotence of the send_tx method.
-        if let ProcessTxResponse::InvalidTx(
-            near_primitives::errors::InvalidTxError::InvalidNonce { .. },
-        ) = response
+        // maintain idempotence of the send_tx method. An ECC has no nonce.
+        if let ProcessTxResponse::InvalidTx(InvalidTxError::InvalidNonce { .. }) = response
+            && let Some(signer_account_id) = &signer_account_id
         {
-            if self.tx_exists(tx_hash, &signer_account_id).await? {
+            if self.tx_exists(tx_hash, signer_account_id).await? {
                 return Ok(ProcessTxResponse::ValidTx);
             }
         }
@@ -1025,11 +1258,8 @@ impl JsonRpcHandler {
 
     async fn send_tx(
         &self,
-        request_data: near_jsonrpc_primitives::types::transactions::RpcSendTransactionRequest,
-    ) -> Result<
-        near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
-        near_jsonrpc_primitives::types::transactions::RpcTransactionError,
-    > {
+        request_data: RpcSendTransactionEnvelopeRequest,
+    ) -> Result<RpcTransactionResponse, RpcTransactionError> {
         metrics::report_wait_until_metric("send_tx", &request_data.wait_until);
 
         if request_data.wait_until == TxExecutionStatus::None {
@@ -1039,34 +1269,39 @@ impl JsonRpcHandler {
                 final_execution_status: TxExecutionStatus::None,
             });
         }
-        let tx = request_data.signed_transaction;
-        match self.send_tx_internal(tx.clone(), false).await? {
-            ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted => {
-                self.tx_status_fetch(
-                    near_jsonrpc_primitives::types::transactions::TransactionInfo::from_signed_tx(tx.clone()),
-                    request_data.wait_until,
-                    false,
-                ).await
+        let tx = request_data.transaction;
+        let transaction = match &tx {
+            TransactionEnvelope::Signed(signed_tx) => {
+                let tx_info = TransactionInfo::from_signed_tx(signed_tx.clone());
+                TransactionToWaitFor::Known(Box::new(tx_info))
             }
-            network_client_response=> {
-                Err(
-                    near_jsonrpc_primitives::types::transactions::RpcTransactionError::from_network_client_responses(
-                        network_client_response
-                    )
-                )
+            TransactionEnvelope::Unsigned(call) => TransactionToWaitFor::ExternalCall {
+                call: Box::new(TransactionInfo::TransactionId {
+                    tx_hash: *call.hash_without_state_init(),
+                    sender_account_id: call.contract_id().clone(),
+                }),
+                sent_at: self.chain_head_height().await?,
+            },
+        };
+        match self.send_tx_internal(tx, false).await? {
+            ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted => {
+                self.tx_status_fetch(transaction, request_data.wait_until, false).await
+            }
+            network_client_response => {
+                Err(RpcTransactionError::from_network_client_responses(network_client_response))
             }
         }
     }
 
     async fn send_tx_commit(
         &self,
-        request_data: near_jsonrpc_primitives::types::transactions::RpcSendTransactionRequest,
+        request_data: RpcSendTransactionEnvelopeRequest,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        self.send_tx(RpcSendTransactionRequest {
-            signed_transaction: request_data.signed_transaction,
+        self.send_tx(RpcSendTransactionEnvelopeRequest {
+            transaction: request_data.transaction,
             wait_until: TxExecutionStatus::ExecutedOptimistic,
         })
         .await
@@ -1740,7 +1975,11 @@ impl JsonRpcHandler {
         let result = self
             .view_client_send(ClientQuery::new(
                 request_data.block_reference,
-                QueryRequest::ViewAccessKeyList { account_id: request_data.account_id },
+                QueryRequest::ViewAccessKeyList {
+                    account_id: request_data.account_id,
+                    after_key: request_data.after_key,
+                    limit: request_data.limit,
+                },
             ))
             .await;
         let query_response: QueryResponse =
@@ -1804,6 +2043,7 @@ impl JsonRpcHandler {
                     account_id: request_data.account_id,
                     method_name: request_data.method_name,
                     args: request_data.args,
+                    state_init: request_data.state_init,
                 },
             ))
             .await;
@@ -1830,14 +2070,19 @@ impl JsonRpcHandler {
         &self,
         request_data: near_jsonrpc_primitives::types::transactions::RpcTransactionStatusRequest,
         fetch_receipt: bool,
+        method_name: &str,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        metrics::report_wait_until_metric("tx_status", &request_data.wait_until);
+        metrics::report_wait_until_metric(method_name, &request_data.wait_until);
 
         let tx_status = self
-            .tx_status_fetch(request_data.transaction_info, request_data.wait_until, fetch_receipt)
+            .tx_status_fetch(
+                TransactionToWaitFor::Known(Box::new(request_data.transaction_info)),
+                request_data.wait_until,
+                fetch_receipt,
+            )
             .await?;
         Ok(tx_status.rpc_into())
     }
@@ -2397,6 +2642,71 @@ impl JsonRpcHandler {
         })
     }
 
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_chunk_execution_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofRequest {
+            chunk_id,
+            light_client_head,
+        } = request;
+        let chunk_execution_proof: ChunkExecutionProofView = self
+            .view_client_send(GetLightClientChunkExecutionProof { chunk_id, light_client_head })
+            .await?;
+        Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofResponse {
+            chunk_execution_proof,
+        })
+    }
+
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_execution_outcome_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofRequest {
+            id,
+            light_client_head,
+        } = request;
+        let response: GetLightClientExecutionOutcomeProofResponse = self
+            .view_client_send(GetLightClientExecutionOutcomeProof { id, light_client_head })
+            .await?;
+        Ok(
+            near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofResponse {
+                chunk_execution_proof: response.chunk_execution_proof,
+                outcome_proof: response.outcome_proof,
+            },
+        )
+    }
+
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_state_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofRequest {
+            chunk_id,
+            target,
+            light_client_head,
+        } = request;
+        let response: GetLightClientStateProofResponse = self
+            .view_client_send(GetLightClientStateProof { chunk_id, target, light_client_head })
+            .await?;
+        Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofResponse {
+            chunk_execution_proof: response.chunk_execution_proof,
+            state_proof: response.state_proof,
+        })
+    }
+
     async fn network_info(
         &self,
     ) -> Result<
@@ -2597,7 +2907,6 @@ impl JsonRpcHandler {
     }
 }
 
-#[cfg(feature = "test_features")]
 impl JsonRpcHandler {
     fn adv_disable_header_sync(&self, _params: Value) -> Result<Value, RpcError> {
         self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableHeaderSync);
@@ -2976,7 +3285,8 @@ pub fn create_jsonrpc_app(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     pool: Arc<RwLock<ShardedRpcPool>>,
 ) -> Router {
@@ -2985,12 +3295,15 @@ pub fn create_jsonrpc_app(
         polling_config,
         limits_config,
         enable_debug_rpc,
+        enable_indexer_rpc,
+        indexer_max_concurrent_requests,
         experimental_debug_pages_src_path: debug_pages_src_path,
         ..
     } = config;
 
     // Create shared state
     let handler = Arc::new(JsonRpcHandler {
+        indexer_requests: Semaphore::new(indexer_max_concurrent_requests),
         clock,
         client_sender,
         view_client_sender,
@@ -2999,10 +3312,11 @@ pub fn create_jsonrpc_app(
         polling_config,
         genesis_config,
         enable_debug_rpc,
+        enable_indexer_rpc,
         debug_pages_src_path: debug_pages_src_path.map(Into::into),
         entity_debug_handler,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         block_notification_watcher,
         pool,
     });
@@ -3056,7 +3370,8 @@ pub async fn start_http(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     pool: Arc<RwLock<ShardedRpcPool>>,
     future_spawner: &dyn FutureSpawner,
@@ -3076,8 +3391,8 @@ pub async fn start_http(
         process_tx_sender,
         peer_manager_sender,
         block_notification_watcher,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         entity_debug_handler,
         pool,
     );

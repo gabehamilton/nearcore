@@ -1,5 +1,5 @@
 use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::setup::setup_mock;
+use crate::env::setup::{setup_mock, setup_no_network};
 use crate::env::test_env::TestEnv;
 use crate::env::test_env_builder::TestEnvBuilder;
 use crate::utils::process_blocks::{
@@ -8,22 +8,24 @@ use crate::utils::process_blocks::{
 use assert_matches::assert_matches;
 use itertools::Itertools;
 use near_async::ActorSystem;
-use near_async::messaging::{CanSend, CanSendAsync};
+use near_async::messaging::{CanSend, CanSendAsync, IntoSender, noop};
 use near_async::time::{Clock, Duration};
+use near_chain::state_snapshot_actor::snapshot_hash_for_sync_hash;
 use near_chain::types::{LatestKnown, RuntimeAdapter};
 use near_chain::{BlockProcessingArtifact, ChainStoreAccess, Error, Provenance};
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, Genesis, ProtocolVersionCheckConfig};
+use near_client::sync::header::MAX_BLOCK_HEADERS;
 use near_client::test_utils::{create_chunk, create_chunk_on_height};
 use near_client::{GetBlockWithMerkleTree, ProcessTxResponse, ProduceChunkResult};
 use near_client_primitives::types::{EpochSyncStatus, SyncStatus};
 use near_crypto::{InMemorySigner, KeyType, Signature};
 use near_epoch_manager::EpochManagerAdapter;
-use near_network::client::{BlockApproval, BlockResponse, SetNetworkInfo};
+use near_network::client::{BlockApproval, BlockHeadersResponse, BlockResponse, SetNetworkInfo};
 use near_network::test_utils::MockPeerManagerAdapter;
 use near_network::types::{
-    BlockInfo, ConnectedPeerInfo, HighestHeightPeerInfo, NetworkInfo, PeerChainInfo,
-    PeerManagerMessageRequest, PeerManagerMessageResponse, PeerType,
+    BlockInfo, ConnectedPeerInfo, NetworkInfo, PeerChainInfo, PeerManagerMessageRequest,
+    PeerManagerMessageResponse, PeerType,
 };
 use near_network::types::{FullPeerInfo, NetworkRequests, NetworkResponses};
 use near_network::types::{PeerInfo, ReasonForBan};
@@ -31,8 +33,9 @@ use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::{init_integration_logger, init_test_logger};
 use near_parameters::{ActionCosts, ExtCosts};
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
-use near_pool::types::TransactionGroupIterator;
+use near_pool::types::{PooledGroup, TransactionGroupIterator};
 use near_primitives::block::Approval;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::errors::TxExecutionError;
 use near_primitives::errors::{ActionError, ActionErrorKind, InvalidTxError};
 use near_primitives::hash::{CryptoHash, hash};
@@ -40,19 +43,18 @@ use near_primitives::merkle::{PartialMerkleTree, verify_hash};
 use near_primitives::receipt::DelayedReceiptIndices;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderV3};
-use near_primitives::state_part::{PartId, StatePart};
+use near_primitives::state_part::{StatePart, StatePartId};
 use near_primitives::state_sync::StatePartKey;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
 use near_primitives::test_utils::TestBlockBuilder;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::{
-    Action, ExecutionStatus, FunctionCallAction, SignedTransaction, Transaction, TransactionV0,
-    ValidatedTransaction,
+    Action, ExecutionStatus, SignedTransaction, Transaction, TransactionV0, ValidatedTransaction,
 };
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, NumBlocks};
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest, QueryResponseKind};
 use near_primitives_core::num_rational::Ratio;
 use near_store::NodeStorage;
@@ -236,7 +238,7 @@ async fn produce_block_with_approvals() {
     }
 }
 
-/// Sends one invalid block followed by one valid block, and checks that client announces only valid block.
+/// Sends several invalid blocks followed by one valid block, and checks that client announces only valid block.
 /// and that the node bans the peer for invalid block header.
 async fn invalid_blocks_common(is_requested: bool) {
     init_test_logger();
@@ -471,14 +473,6 @@ async fn client_sync_headers() {
             }],
             num_connected_peers: 1,
             peer_max_count: 1,
-            highest_height_peers: vec![HighestHeightPeerInfo {
-                peer_info: peer_info2,
-                genesis_id: Default::default(),
-                highest_block_height: 5,
-                highest_block_hash: hash(&[5]),
-                tracked_shards: vec![],
-                archival: false,
-            }],
             sent_bytes_per_sec: 0,
             received_bytes_per_sec: 0,
             known_producers: vec![],
@@ -493,6 +487,54 @@ async fn client_sync_headers() {
         _ = done.cancelled() => {},
         _ = timeout => panic!("Timeout exceeded while waiting for client sync headers."),
     }
+}
+
+/// A header response may carry at most MAX_BLOCK_HEADERS headers. A peer that sends more is
+/// rejected as abusive instead of having its headers processed.
+#[tokio::test]
+async fn client_rejects_oversized_block_headers_response() {
+    init_test_logger();
+    let actor_system = ActorSystem::new();
+    let actor_handles = setup_no_network(
+        Clock::real(),
+        actor_system.clone(),
+        vec!["test".parse().unwrap()],
+        "other".parse().unwrap(),
+        true,
+        false,
+    );
+
+    // The limit is checked on the length alone, so any header works here. Genesis is already
+    // known, which makes a response at the limit a no-op for the chain.
+    let (genesis_block, _) = actor_handles
+        .view_client_actor
+        .send_async(GetBlockWithMerkleTree::latest())
+        .await
+        .unwrap()
+        .unwrap();
+    let header: Arc<BlockHeader> = Arc::new(genesis_block.header.into());
+    let peer_id = PeerInfo::random().id;
+
+    let res = actor_handles
+        .client_actor
+        .send_async(
+            BlockHeadersResponse(vec![header.clone(); MAX_BLOCK_HEADERS as usize], peer_id.clone())
+                .span_wrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, Ok(()));
+
+    let res = actor_handles
+        .client_actor
+        .send_async(
+            BlockHeadersResponse(vec![header; MAX_BLOCK_HEADERS as usize + 1], peer_id).span_wrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, Err(ReasonForBan::Abusive));
+
+    actor_system.stop();
 }
 
 #[test]
@@ -709,6 +751,29 @@ fn test_bad_orphan() {
         assert_matches!(res.unwrap_err(), Error::InvalidSignature);
     }
     {
+        let mut block = env.clients[0].produce_block(11).unwrap().unwrap();
+        let mut_block = Arc::make_mut(&mut block);
+        {
+            let chunk = mut_block.mut_chunks()[0].get_mut();
+            match &mut chunk.inner {
+                ShardChunkHeaderInner::V1(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V2(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V3(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V4(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V5(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V6(inner) => inner.height_created = u64::MAX,
+            }
+            chunk.hash = ShardChunkHeaderV3::compute_hash(&chunk.inner);
+        }
+        mut_block.recompute_fields_derived_from_chunks();
+        mut_block.mut_header().set_prev_hash(CryptoHash([5; 32]));
+        mut_block.mut_header().resign(&*signer);
+        let orphans_len = env.clients[0].chain.orphans_len();
+        let res = env.clients[0].process_block_test(block.into(), Provenance::NONE);
+        assert_matches!(res.unwrap_err(), Error::InvalidChunk(_));
+        assert_eq!(env.clients[0].chain.orphans_len(), orphans_len);
+    }
+    {
         // Orphan block that's too far ahead: 20 * epoch_length
         let mut block = block.clone();
         let mut_block = Arc::make_mut(&mut block);
@@ -798,7 +863,7 @@ fn test_bad_chunk_mask() {
             }
             mut_block
                 .mut_header()
-                .resign(&*env.client(&block_producer).validator_signer.get().unwrap().clone());
+                .resign(&*env.client(&block_producer).validator_signer.get().unwrap());
 
             for client in &mut env.clients {
                 let res = client
@@ -1146,12 +1211,12 @@ fn test_gc_execution_outcome() {
     for i in 1..epoch_length {
         env.produce_block(0, i);
     }
-    assert!(env.clients[0].chain.get_final_transaction_result(&tx_hash).is_ok());
+    assert!(env.get_final_transaction_result(&tx_hash).is_ok());
 
     for i in epoch_length..=epoch_length * 6 + 1 {
         env.produce_block(0, i);
     }
-    assert!(env.clients[0].chain.get_final_transaction_result(&tx_hash).is_err());
+    assert!(env.get_final_transaction_result(&tx_hash).is_err());
 }
 
 #[test]
@@ -1210,18 +1275,18 @@ fn slow_test_process_block_after_state_sync() {
         .state_sync_adapter
         .compute_state_response_header(shard_id, sync_hash)
         .unwrap();
-    let state_root = header.chunk_prev_state_root();
-    let sync_prev_header = env.clients[0].chain.get_previous_header(sync_block.header()).unwrap();
-    let sync_prev_prev_hash = sync_prev_header.prev_hash();
+    let state_root = header.synced_state_root();
+    let snapshot_hash =
+        snapshot_hash_for_sync_hash(env.clients[0].chain.chain_store(), &sync_hash).unwrap();
 
     let state_part = env.clients[0]
         .runtime_adapter
-        .obtain_state_part(shard_id, &sync_prev_prev_hash, &state_root, PartId::new(0, 1))
+        .obtain_state_part(shard_id, &snapshot_hash, &state_root, StatePartId::new(0, 1))
         .unwrap();
     let epoch_id = *env.clients[0].chain.get_block_header(&sync_hash).unwrap().epoch_id();
     env.clients[0]
         .runtime_adapter
-        .apply_state_part(shard_id, &state_root, PartId::new(0, 1), &state_part, &epoch_id)
+        .apply_state_part(shard_id, &state_root, StatePartId::new(0, 1), &state_part, &epoch_id)
         .unwrap();
     let block = env.clients[0].produce_block(next_height).unwrap().unwrap();
     env.clients[0].process_block_test(block.into(), Provenance::PRODUCED).unwrap();
@@ -1300,10 +1365,7 @@ fn test_tx_forwarding_no_double_forwarding() {
     let tx = env.tx_from_actions(vec![], &signer, signer.get_account_id());
     // The transaction has already been forwarded, so it won't be forwarded again.
     let is_forwarded = true;
-    assert_eq!(
-        env.rpc_handlers[0].process_tx(tx, is_forwarded, false),
-        ProcessTxResponse::NoResponse
-    );
+    assert_eq!(env.rpc_handlers[0].process_tx(tx, is_forwarded, false), ProcessTxResponse::Dropped);
     assert!(env.network_adapters[0].requests.read().is_empty());
 }
 
@@ -1455,7 +1517,7 @@ fn test_gc_tail_update() {
         .reset_heads_post_state_sync(
             *sync_block.hash(),
             &mut BlockProcessingArtifact::default(),
-            None,
+            noop().into_sender(),
         )
         .unwrap();
     env.process_block(1, blocks.pop().unwrap(), Provenance::NONE);
@@ -1685,9 +1747,15 @@ fn test_sync_hash_validity() {
             height += 1;
         }
 
-        // This assumes that all shards have new chunks in every block, which should be true
-        // with TestEnv::produce_block()
-        let expected_sync_height = epoch_start + 3;
+        // Spice syncs to the epoch's first block. Otherwise the sync block follows the first
+        // block with two new chunks in every shard, which with a chunk in every shard of every
+        // block, as TestEnv::produce_block() makes, is the epoch's fourth.
+        let expected_sync_height =
+            if ProtocolFeature::Spice.enabled(genesis.config.protocol_version) {
+                epoch_start
+            } else {
+                epoch_start + 3
+            };
 
         for h in epoch_start..height {
             let header = env.clients[0].chain.get_block_header_by_height(h).unwrap();
@@ -1773,12 +1841,7 @@ fn test_validate_chunk_extra() {
         "test0".parse().unwrap(),
         "test0".parse().unwrap(),
         &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "write_block_height".to_string(),
-            args: vec![],
-            gas: Gas::from_teragas(100),
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("write_block_height", vec![], Gas::from_teragas(100))],
         *last_block.hash(),
     );
     assert_eq!(
@@ -1811,7 +1874,7 @@ fn test_validate_chunk_extra() {
         *chunk_header.height_included_mut() = i as BlockHeight + next_height;
         let chunk_headers = vec![chunk_header.clone()];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
 
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
@@ -1850,7 +1913,7 @@ fn test_validate_chunk_extra() {
         .distribute_and_persist_encoded_chunk(chunk, merkle_paths, receipts, validator_id)
         .unwrap();
     env.clients[0].chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
-    env.clients[0].process_blocks_with_missing_chunks(None);
+    env.clients[0].process_blocks_with_missing_chunks();
     let accepted_blocks = env.clients[0].finish_block_in_processing(block1.hash());
     assert_eq!(accepted_blocks.len(), 1);
     env.clients[0].chain.test_paused_blocks.resume(block2.hash());
@@ -2000,7 +2063,7 @@ fn slow_test_catchup_gas_price_change() {
             .set_state_part(
                 shard_id,
                 sync_hash,
-                PartId::new(i, num_parts),
+                StatePartId::new(i, num_parts),
                 &state_sync_parts[i as usize],
             )
             .unwrap();
@@ -2016,7 +2079,6 @@ fn slow_test_catchup_gas_price_change() {
                     ShardUId::single_shard(),
                     &mut store_update.flat_store_update()
                 )
-                .unwrap()
         );
         store_update.commit();
         for part_id in 0..num_parts {
@@ -2027,8 +2089,8 @@ fn slow_test_catchup_gas_price_change() {
                 .runtime_adapter
                 .apply_state_part(
                     shard_id,
-                    &state_sync_header.chunk_prev_state_root(),
-                    PartId::new(part_id, num_parts),
+                    &state_sync_header.synced_state_root(),
+                    StatePartId::new(part_id, num_parts),
                     &part,
                     blocks[5].header().epoch_id(),
                 )
@@ -2085,7 +2147,7 @@ fn test_block_execution_outcomes() {
     // Due to gas limit, the first two transactions will create local receipts and they get executed
     // in the same block. The last local receipt will become delayed receipt
     for (i, id) in tx_hashes.into_iter().enumerate() {
-        let execution_outcome = env.clients[0].chain.get_execution_outcome(&id).unwrap();
+        let execution_outcome = env.get_execution_outcome(&id).unwrap();
         assert_eq!(execution_outcome.outcome_with_id.outcome.receipt_ids.len(), 1);
         expected_outcome_ids.insert(id);
         if i < 2 {
@@ -2119,7 +2181,23 @@ fn test_block_execution_outcomes() {
     let next_chunk = env.clients[0].chain.get_chunk(&next_block.chunks()[0].chunk_hash()).unwrap();
     let shard_id = next_chunk.shard_id();
     assert!(next_chunk.to_transactions().is_empty());
-    assert!(next_chunk.prev_outgoing_receipts().is_empty());
+    // The two action receipts processed in block 2 each emit a price_surplus gas-refund
+    // receipt, which then becomes `prev_outgoing_receipts` of block 3.
+    let expected_refund_receipts_in_chunk = 2;
+    // The refund receipts are produced by executing block 2's chunk. Without spice they ride in
+    // block 3's chunk as `prev_outgoing_receipts`; with spice chunks carry no outgoing receipts
+    // (that field is always empty) and the produced receipts are stored keyed by the block whose
+    // chunk produced them.
+    let refund_receipts_in_chunk = if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+        env.clients[0]
+            .chain
+            .chain_store()
+            .get_outgoing_receipts(block.hash(), shard_id)
+            .map_or(0, |receipts| receipts.len())
+    } else {
+        next_chunk.prev_outgoing_receipts().len()
+    };
+    assert_eq!(refund_receipts_in_chunk, expected_refund_receipts_in_chunk);
     let execution_outcomes_from_block = env.clients[0]
         .chain
         .chain_store()
@@ -2127,8 +2205,12 @@ fn test_block_execution_outcomes() {
         .unwrap()
         .remove(&shard_id)
         .unwrap();
-    assert_eq!(execution_outcomes_from_block.len(), 1);
-    assert!(execution_outcomes_from_block[0].outcome_with_id.id == delayed_receipt_id[0]);
+    // The delayed action receipt is processed plus, under the feature, the refund receipts
+    // for the previously-processed receipts are also processed in this block.
+    assert_eq!(execution_outcomes_from_block.len(), 1 + expected_refund_receipts_in_chunk);
+    assert!(
+        execution_outcomes_from_block.iter().any(|o| o.outcome_with_id.id == delayed_receipt_id[0])
+    );
 }
 
 #[test]
@@ -2169,7 +2251,7 @@ fn test_save_tx_outcomes_false() {
 
     // Check that the execution outcomes are not saved in the chain store.
     for id in tx_hashes {
-        let execution_outcome = env.clients[0].chain.get_execution_outcome(&id);
+        let execution_outcome = env.get_execution_outcome(&id);
         assert_matches!(execution_outcome, Err(Error::DBNotFoundErr(_)));
     }
 }
@@ -2220,10 +2302,10 @@ fn test_refund_receipts_processing() {
     let test_shard_uid = ShardUId { version: 1, shard_id: 0 };
     let test_shard_id = test_shard_uid.shard_id();
     for tx_hash in tx_hashes {
-        let tx_outcome = env.clients[0].chain.get_execution_outcome(&tx_hash).unwrap();
+        let tx_outcome = env.get_execution_outcome(&tx_hash).unwrap();
         assert_eq!(tx_outcome.outcome_with_id.outcome.receipt_ids.len(), 1);
         if let ExecutionStatus::SuccessReceiptId(id) = tx_outcome.outcome_with_id.outcome.status {
-            let receipt_outcome = env.clients[0].chain.get_execution_outcome(&id).unwrap();
+            let receipt_outcome = env.get_execution_outcome(&id).unwrap();
             assert_matches!(
                 receipt_outcome.outcome_with_id.outcome.status,
                 ExecutionStatus::Failure(TxExecutionError::ActionError(ActionError {
@@ -2242,8 +2324,7 @@ fn test_refund_receipts_processing() {
             let chunk_extra = env.clients[0]
                 .chain
                 .get_chunk_extra(&receipt_outcome.block_hash, &test_shard_uid)
-                .unwrap()
-                .clone();
+                .unwrap();
             assert!(chunk_extra.gas_used() >= chunk_extra.gas_limit());
         } else {
             unreachable!("Transaction must succeed");
@@ -2387,7 +2468,7 @@ fn test_epoch_protocol_version_change() {
         let mut block = env.clients[index].produce_block(i).unwrap().unwrap();
         // upgrade to new protocol version but in the second epoch one node vote for the old version.
         if i != 10 {
-            set_block_protocol_version(&mut block, block_producer.clone(), PROTOCOL_VERSION);
+            set_block_protocol_version(&mut block, block_producer, PROTOCOL_VERSION);
         }
         for j in 0..2 {
             env.clients[j].process_block_test(block.clone().into(), Provenance::NONE).unwrap();
@@ -2696,7 +2777,7 @@ fn test_query_final_state() {
     for i in 1..5 {
         let block = env.clients[0].produce_block(i).unwrap().unwrap();
         blocks.push(block.clone());
-        env.process_block(0, block.clone(), Provenance::PRODUCED);
+        env.process_block(0, block, Provenance::PRODUCED);
     }
 
     let query_final_state =
@@ -2775,7 +2856,7 @@ fn test_fork_receipt_ids() {
         *chunk_header.height_included_mut() = block.header().height();
         let chunk_headers = vec![chunk_header];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
         mut_block.mut_header().resign(&validator_signer);
@@ -2828,7 +2909,7 @@ fn test_fork_execution_outcome() {
         *chunk_header.height_included_mut() = block.header().height();
         let chunk_headers = vec![chunk_header];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
         mut_block.mut_header().resign(&validator_signer);
@@ -2847,7 +2928,7 @@ fn test_fork_execution_outcome() {
     let receipt_execution_outcomes =
         env.clients[0].chain.mut_chain_store().get_outcomes_by_id(&receipt_id).unwrap();
     assert_eq!(receipt_execution_outcomes.len(), 2);
-    let canonical_chain_outcome = env.clients[0].chain.get_execution_outcome(&receipt_id).unwrap();
+    let canonical_chain_outcome = env.get_execution_outcome(&receipt_id).unwrap();
     assert_eq!(canonical_chain_outcome.block_hash, *block2.hash());
 
     // Make sure that GC cleanups execution outcomes.
@@ -3029,6 +3110,7 @@ fn pool_tx_hashes(env: &TestEnv, shard_uid: ShardUId) -> HashSet<CryptoHash> {
     let mut pool = env.clients[0].chunk_producer.sharded_tx_pool.lock();
     let Some(mut iter) = pool.get_pool_iterator(shard_uid) else { return hashes };
     while let Some(group) = iter.next() {
+        let PooledGroup::Signed(group) = group else { continue };
         while let Some(tx) = group.next() {
             hashes.insert(tx.get_hash());
         }
@@ -3320,16 +3402,16 @@ fn test_congestion_receipt_execution() {
     }
 
     for tx_hash in &tx_hashes {
-        let final_outcome = env.clients[0].chain.get_final_transaction_result(tx_hash).unwrap();
+        let final_outcome = env.get_final_transaction_result(tx_hash).unwrap();
         assert_matches!(final_outcome.status, FinalExecutionStatus::SuccessValue(_));
 
         // Check that all receipt ids have corresponding execution outcomes. This means that all receipts generated are executed.
-        let transaction_outcome = env.clients[0].chain.get_execution_outcome(tx_hash).unwrap();
+        let transaction_outcome = env.get_execution_outcome(tx_hash).unwrap();
         let mut receipt_ids: VecDeque<_> =
             transaction_outcome.outcome_with_id.outcome.receipt_ids.into();
         while !receipt_ids.is_empty() {
             let receipt_id = receipt_ids.pop_front().unwrap();
-            let receipt_outcome = env.clients[0].chain.get_execution_outcome(&receipt_id).unwrap();
+            let receipt_outcome = env.get_execution_outcome(&receipt_id).unwrap();
             match receipt_outcome.outcome_with_id.outcome.status {
                 ExecutionStatus::SuccessValue(_) | ExecutionStatus::SuccessReceiptId(_) => {}
                 ExecutionStatus::Failure(_) | ExecutionStatus::Unknown => {
@@ -3363,12 +3445,7 @@ fn test_validator_stake_host_function() {
         "test0".parse().unwrap(),
         "test0".parse().unwrap(),
         &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "ext_validator_stake".to_string(),
-            args: b"test0".to_vec(),
-            gas: Gas::from_teragas(100),
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("ext_validator_stake", b"test0", Gas::from_teragas(100))],
         *genesis_block.hash(),
     );
     assert_eq!(
@@ -3413,10 +3490,10 @@ mod contract_precompilation_tests {
     use super::*;
     use crate::utils::process_blocks::produce_blocks_from_height;
     use near_primitives::test_utils::MockEpochInfoProvider;
+    use near_runtime::state_viewer::TrieViewer;
+    use near_runtime::state_viewer::ViewApplyState;
     use near_store::TrieUpdate;
     use near_vm_runner::{ContractCode, FilesystemContractRuntimeCache};
-    use node_runtime::state_viewer::TrieViewer;
-    use node_runtime::state_viewer::ViewApplyState;
 
     const EPOCH_LENGTH: u64 = 25;
 
@@ -3431,17 +3508,16 @@ mod contract_precompilation_tests {
             .state_sync_adapter
             .get_state_response_header(shard_id, sync_hash)
             .unwrap();
-        let state_root = state_sync_header.chunk_prev_state_root();
-        let sync_prev_header =
-            env.clients[0].chain.get_previous_header(sync_block.header()).unwrap();
-        let sync_prev_prev_hash = sync_prev_header.prev_hash();
+        let state_root = state_sync_header.synced_state_root();
+        let snapshot_hash =
+            snapshot_hash_for_sync_hash(env.clients[0].chain.chain_store(), &sync_hash).unwrap();
         let state_part = env.clients[0]
             .runtime_adapter
-            .obtain_state_part(shard_id, &sync_prev_prev_hash, &state_root, PartId::new(0, 1))
+            .obtain_state_part(shard_id, &snapshot_hash, &state_root, StatePartId::new(0, 1))
             .unwrap();
         env.clients[1]
             .runtime_adapter
-            .apply_state_part(shard_id, &state_root, PartId::new(0, 1), &state_part, &epoch_id)
+            .apply_state_part(shard_id, &state_root, StatePartId::new(0, 1), &state_part, &epoch_id)
             .unwrap();
     }
 
@@ -3535,6 +3611,7 @@ mod contract_precompilation_tests {
                 &"test0".parse().unwrap(),
                 "log_something",
                 &[],
+                None,
                 &mut logs,
                 &MockEpochInfoProvider::default(),
             )

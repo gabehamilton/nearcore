@@ -1,23 +1,25 @@
 # Post-Quantum Signatures (ML-DSA-65)
 
 This document captures the load-bearing design decisions and known caveats of
-the post-quantum transaction-signature integration introduced under the
-`PostQuantumSignatures` protocol feature. It does not document every code
-change; for that, read the protocol-feature commit and the cross-references
-below.
+the post-quantum transaction-signature integration. It does not document every
+code change; for that, read the stabilization commit (protocol version 85) and
+the cross-references below.
 
 ## Summary
 
 NEAR supports a third transaction-signature scheme - FIPS 204 **ML-DSA-65** -
 alongside the existing `ed25519` and `secp256k1` schemes. Existing schemes are
-NOT deprecated. ML-DSA-65 is accepted in transactions and as access keys after
-the `PostQuantumSignatures` protocol feature activates (stabilized at protocol
-version 85).
+NOT deprecated. ML-DSA-65 has been accepted in transactions and as access keys
+since protocol version 85.
 
-Scope of the integration: transaction signing and access keys only. Validator
-keys, block/chunk signatures, host-function verification primitives, and
-implicit-account derivation remain unchanged and are out of scope for this
-feature.
+Contracts can also verify ML-DSA-65 signatures on-chain through the
+`ml_dsa_verify` host function (§7), which is gated separately from the
+transaction-signature work. It is available from protocol version 87
+(nearcore 2.14.0).
+
+Scope of the integration: transaction signing, access keys, and the
+`ml_dsa_verify` host function. Validator keys, block/chunk signatures, and
+implicit-account derivation remain unchanged and are out of scope.
 
 ## Key design decisions
 
@@ -92,7 +94,8 @@ dependency graph or explicit, justified policy exceptions.
 
 ### 2. Protocol gating
 
-A single `ProtocolFeature::PostQuantumSignatures` gate controls:
+The feature was initially gated behind `ProtocolFeature::PostQuantumSignatures`
+across three admission points:
 
 - Whether ML-DSA-65 is permitted as a transaction signer
   (`core/primitives/src/transaction.rs::check_valid_for_config`).
@@ -103,12 +106,12 @@ A single `ProtocolFeature::PostQuantumSignatures` gate controls:
 
 Borsh deserialization of `PublicKey::MLDSA65` and `Signature::MLDSA65` is
 **not** gated - once a value enters state it must always parse - but the
-action-validation gates ensure no ML-DSA-65 value can enter state on a
-pre-feature protocol. Practically that means: when `PostQuantumSignatures`
-activates, no ML-DSA-65 access keys exist in state yet, so the runtime
-doesn't have to handle a mixed population of "legacy keys we tolerated
-before the gate existed" and "keys added under the new rules" - every
-ML-DSA-65 key in state was added under the new rules.
+action-validation gates ensured no ML-DSA-65 value could enter state on a
+pre-feature protocol. Practically that means: at the moment of activation
+no ML-DSA-65 access keys existed in state, so the runtime doesn't have to
+handle a mixed population of "legacy keys we tolerated before the gate
+existed" and "keys added under the new rules" - every ML-DSA-65 key in
+state was added under the new rules.
 
 ### 3. `PublicKey` enum extension and `PublicKeyHandle` split
 
@@ -219,19 +222,42 @@ integration:
   the verification-pricing note under "Resolved during integration" for the
   full mechanism.
 
-### 7. Out-of-scope (and why)
+### 7. `ml_dsa_verify` host function
+
+Contracts verify ML-DSA-65 signatures on-chain through `ml_dsa_verify`:
+
+```text
+ml_dsa_verify(sig_len, sig_ptr, msg_len, msg_ptr, pub_key_len, pub_key_ptr) -> u64
+```
+
+- Inputs follow the usual memory-or-register convention: pass `u64::MAX` as a
+  length to declare that the corresponding pointer is a register id. Returns 1
+  for a valid signature, 0 for an invalid one.
+- The signature must be 3309 bytes and the public key the 1952-byte raw FIPS 204
+  encoding. A length mismatch aborts the call with
+  `HostError::MlDsaVerifyInvalidInput`; well-sized inputs that simply fail to
+  verify return 0.
+- The message is handed to the verifier as-is - ML-DSA hashes it internally, so
+  the caller must not pre-hash - with an empty context string, matching
+  transaction-level ML-DSA-65 signatures.
+
+Gas:
+
+| parameter                 | value                         |
+|---------------------------|-------------------------------|
+| `wasm_ml_dsa_verify_base` | `540_000_000_000` (540 Ggas)  |
+| `wasm_ml_dsa_verify_byte` | `11_000_000` (11 Mgas)        |
+
+### 8. Out-of-scope (and why)
 
 - **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
   (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
   variant.
 - **Implicit accounts** (NEAR-style and ETH-style) unchanged. PQ implicit
   accounts are a separate research item.
-- **Host functions / on-chain verification primitives**: no `ml_dsa_verify`
-  host function added. Contracts wanting to verify PQ signatures will
-  continue using ed25519 host fn until a separate proposal lands.
-- **Cross-network mirror** (`tools/mirror/src/key_mapping.rs`) panics on
-  ML-DSA-65 pubkey mapping; deterministic-derivation scheme for PQ keys is a
-  follow-up.
+- **Host functions / on-chain verification primitives**: out of scope for the
+  initial transaction-signature integration - `ml_dsa_verify` landed afterwards
+  under its own config gate, see §7.
 - **ETH wallet contract** (`integration-tests/src/tests/features/wallet_contract.rs`)
   marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
   are explicitly ed25519/secp256k1.
@@ -252,7 +278,8 @@ integration:
    version bump and consider pinning.
 
 4. **Variable-time verify**: bounded but real. Gas pricing must cover the
-   worst-case observed verify, not the average.
+   worst-case observed verify, not the average - this applies to both
+   `ml_dsa_65_verification_cost` (§6) and `wasm_ml_dsa_verify_base` (§7).
 
 5. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
    entries. Public-facing wallets/explorers need to know their own pubkey to
@@ -311,12 +338,11 @@ so the history is legible:
 `SignedTransaction::get_size()` counts only the inner `Transaction` body, so it
 under-counted every ML-DSA-65 tx by its ~3.3 KiB signature - including inside
 `combined_transactions_size_limit`, the bound on transaction bytes carried by
-the `ChunkStateWitness`. `SignedTransaction::wire_size()` now returns the full
-borsh length (signature included), and `size_for_limits(protocol_version)`
-selects it for the `max_transaction_size` and `combined_transactions_size_limit`
-gates from `PostQuantumSignatures` onward (version-gated to keep chunk
-production deterministic across the boundary). The mempool counts `wire_size()`
-unconditionally, since it physically buffers the signature. *Pricing* the extra
+the `ChunkStateWitness`. `SignedTransaction::wire_size()` returns the full
+borsh length (signature included), and `size_for_limits()` uses it for the
+`max_transaction_size` and `combined_transactions_size_limit` gates. The
+mempool counts `wire_size()` unconditionally, since it physically buffers the
+signature. *Pricing* the extra
 size - e.g. a per-wire-byte gas surcharge at conversion time, mirroring the
 verify cost - is deferred: the accounting fix closes the witness-honesty gap on
 its own, independent of any later pricing decision. A per-byte component on
@@ -327,20 +353,11 @@ same deferred bucket.
 
 These do not block stabilization and are tracked as follow-up work:
 
-1. **Mirror / fork-network cross-network support for PQ keys.** Behavior is
-    currently inconsistent across entry points and should be unified before any
-    serious mirroring of a PQ-bearing chain:
-    - `tools/mirror/src/genesis.rs` panics loudly when it encounters an
-      ML-DSA-65 access-key or gas-key-nonce record.
-    - `tools/mirror/src/key_util.rs`, `tools/mirror/src/{offline,online}.rs`,
-      and `tools/fork-network/src/cli.rs` silently `filter_map` / `continue`
-      past hash-form entries with no log or warning, so a real ML-DSA-bearing
-      chain would be silently mirrored with access keys missing.
-    Proper support likely needs a deterministic seed-derived mapping
-    (analogous to ed25519/secp256k1 mapping in `key_mapping.rs`). For now the
-    design accepts that PQ keys cannot be mirrored; at minimum the
-    inconsistency above should be unified to "log + skip" so failures are
-    visible. The `TODO(post-quantum)` markers at these call sites track this.
+1. **Mirror `show-keys from-pubkey` only accepts full pubkeys.**
+    `tools/mirror/src/key_util.rs::map_pub_key` parses a `PublicKey`, so the
+    `ml-dsa-65-hash:` form that `view_access_key_list` returns - and that the
+    other `show-keys` subcommands print - is rejected. Every other mirror and
+    fork-network entry point maps ML-DSA-65 keys via `map_key_handle`.
 
 2. **Wallet/SDK story for the view-RPC change.** Add the
    `near-api-js`/`near-cli-rs` side of the change (external repos), document

@@ -19,11 +19,9 @@ use near_client::client_actor::ClientActor;
 use near_crypto::{InMemorySigner, KeyType, Signer};
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_network::client::ProcessTxRequest;
-use near_primitives::action::{Action, FunctionCallAction};
+use near_primitives::action::Action;
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::{
-    DelayedReceiptIndices, PromiseYieldIndices, ReceiptOrStateStoredReceipt,
-};
+use near_primitives::receipt::{DelayedReceiptIndices, PromiseYieldIndices};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
@@ -146,7 +144,7 @@ pub(crate) fn execute_money_transfers(account_ids: Vec<AccountId>) -> LoopAction
                 let tx = SignedTransaction::send_money(
                     nonce,
                     sender.clone(),
-                    receiver.clone(),
+                    receiver,
                     &create_user_test_signer(&sender).into(),
                     amount,
                     anchor_hash,
@@ -193,7 +191,8 @@ pub(crate) fn execute_storage_operations(
                     continue;
                 }
 
-                let tx_outcome = client_actor.client.chain.get_partial_transaction_result(&tx);
+                let tx_outcome =
+                    client_actor.client.chain.chain_store().get_partial_transaction_result(&tx);
                 let status = tx_outcome.as_ref().map(|o| o.status.clone());
                 assert_matches!(status, Ok(FinalExecutionStatus::SuccessValue(_)));
             }
@@ -212,18 +211,16 @@ pub(crate) fn execute_storage_operations(
             let gas = Gas::from_teragas(20);
             let salt = 2 * tip.height;
             nonce.set(nonce.get() + 1);
-            let read_action = Action::FunctionCall(Box::new(FunctionCallAction {
-                args: near_primitives::test_utils::encode(&[salt]),
-                method_name: "read_value".to_string(),
-                gas: gas,
-                deposit: Balance::ZERO,
-            }));
-            let write_action = Action::FunctionCall(Box::new(FunctionCallAction {
-                args: near_primitives::test_utils::encode(&[salt + 1, salt * 10]),
-                method_name: "write_key_value".to_string(),
-                gas: gas,
-                deposit: Balance::ZERO,
-            }));
+            let read_action = Action::function_call(
+                "read_value",
+                near_primitives::test_utils::encode(&[salt]),
+                gas,
+            );
+            let write_action = Action::function_call(
+                "write_key_value",
+                near_primitives::test_utils::encode(&[salt + 1, salt * 10]),
+                gas,
+            );
             let tx = SignedTransaction::from_actions(
                 nonce.get(),
                 sender_id.clone(),
@@ -261,7 +258,7 @@ fn check_txs_with_retry(
 ) {
     let mut remaining = vec![];
     for (tx, tx_height) in txs.take() {
-        let tx_outcome = client.chain.get_partial_transaction_result(&tx);
+        let tx_outcome = client.chain.chain_store().get_partial_transaction_result(&tx);
         let status = match tx_outcome {
             Err(e) => panic!("transaction {tx} not found: {e}"),
             Ok(outcome) => outcome.status,
@@ -287,7 +284,7 @@ fn check_txs_with_retry(
 /// Returns a loop action that invokes a costly method from a contract
 /// `CALLS_PER_BLOCK_HEIGHT` times per block height.
 ///
-/// The account invoking the contract is taken in sequential order from `signed_ids`.
+/// The account invoking the contract is taken in sequential order from `signer_ids`.
 ///
 /// The account receiving the contract call is taken in sequential order from `receiver_ids`.
 pub(crate) fn call_burn_gas_contract(
@@ -419,12 +416,7 @@ pub(crate) fn send_large_cross_shard_receipts(
                 for target_shard in outgoing_buffers.shards() {
                     let mut receipt_sizes = Vec::new();
                     for receipt in outgoing_buffers.to_shard(target_shard).iter(&memtrie, false) {
-                        let receipt_size = match receipt {
-                            Ok(ReceiptOrStateStoredReceipt::StateStoredReceipt(
-                                state_stored_receipt,
-                            )) => state_stored_receipt.metadata().congestion_size,
-                            _ => panic!("receipt is {:?}", receipt),
-                        };
+                        let receipt_size = receipt.unwrap().metadata().congestion_size;
                         receipt_sizes.push(ByteSize::b(receipt_size));
                     }
                     if !receipt_sizes.is_empty() {
@@ -1262,8 +1254,11 @@ pub(crate) fn promise_yield_repro_missing_trie_value(
                 {
                     let txs = txs.take();
                     for (index, (tx, tx_height)) in txs.iter().enumerate() {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
+                        let tx_outcome = client_actor
+                            .client
+                            .chain
+                            .chain_store()
+                            .get_partial_transaction_result(&tx);
                         let status = tx_outcome.as_ref().map(|o| o.status.clone());
                         tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
                         // First two txs should have been GC'd, so these cannot be found.
@@ -1426,8 +1421,11 @@ pub(crate) fn delayed_receipts_repro_missing_trie_value(
                 (Some(resharding), latest) if latest == resharding + 5 + 5 => {
                     let txs = txs.take();
                     for (tx, tx_height) in &txs {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
+                        let tx_outcome = client_actor
+                            .client
+                            .chain
+                            .chain_store()
+                            .get_partial_transaction_result(&tx);
                         let status = tx_outcome.as_ref().map(|o| o.status.clone());
                         tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
                         assert_matches!(status, Ok(FinalExecutionStatus::SuccessValue(_)));
@@ -1517,7 +1515,7 @@ fn get_trie_node_value<I: borsh::BorshDeserialize + Default>(
 /// Submit a transaction to the node with the given account id.
 fn submit_tx(node_datas: &[NodeExecutionData], rpc_id: &AccountId, tx: SignedTransaction) {
     let process_tx_request =
-        ProcessTxRequest { transaction: tx, is_forwarded: false, check_only: false };
+        ProcessTxRequest { transaction: tx.into(), is_forwarded: false, check_only: false };
     let rpc_node_data = get_node_data(node_datas, rpc_id);
     rpc_node_data.rpc_handler_sender.send(process_tx_request);
 }
@@ -1600,7 +1598,7 @@ where
 fn check_txs_remove_successful(txs: &Cell<Vec<(CryptoHash, BlockHeight)>>, client: &Client) {
     let mut unfinished_txs = Vec::new();
     for (tx_hash, tx_height) in txs.take() {
-        let tx_outcome = client.chain.get_final_transaction_result(&tx_hash);
+        let tx_outcome = client.chain.chain_store().get_final_transaction_result(&tx_hash);
         let status = tx_outcome.as_ref().map(|o| o.status.clone());
         tracing::debug!(target: "test", ?tx_height, ?tx_hash, ?status, "transaction status");
         match status {

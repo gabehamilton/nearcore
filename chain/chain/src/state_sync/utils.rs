@@ -1,13 +1,13 @@
+use crate::spice::core::{CertificationWindow, certification_window};
 use crate::types::BlockHeader;
 use crate::{Chain, ChainStoreAccess};
 use borsh::BorshDeserialize;
 use near_chain_primitives::error::Error;
-use near_primitives::block::Tip;
+use near_primitives::block::{Block, Tip};
 use near_primitives::hash::CryptoHash;
-use near_primitives::types::{EpochHeight, EpochId};
+use near_primitives::types::{BlockHeight, EpochHeight, EpochId};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use near_store::db::CLOUD_PREV_EPOCH_END_KEY;
 use near_store::{DBCol, Store, StoreUpdate};
 use std::sync::Arc;
 
@@ -47,14 +47,9 @@ fn save_epoch_new_chunks<T: ChainStoreAccess>(
         return false;
     }
 
-    let done = num_new_chunks.iter().all(|num_chunks| *num_chunks >= 2);
+    let done = every_shard_has_enough_new_chunks(&num_new_chunks);
 
-    for (num_new_chunks, new_chunk) in num_new_chunks.iter_mut().zip(header.chunk_mask().iter()) {
-        // Only need to reach 2, so don't bother adding more than that
-        if *new_chunk && *num_new_chunks < 2 {
-            *num_new_chunks += 1;
-        }
-    }
+    count_new_chunks(&mut num_new_chunks, header);
 
     store_update.set_ser(DBCol::StateSyncNewChunks, header.hash().as_ref(), &num_new_chunks);
     done
@@ -102,7 +97,7 @@ fn should_keep_sync_hash(
 
 /// Returns the epoch height of the latest fully-archived epoch, if cloud archival is active.
 fn cloud_head_epoch_height(store: &Store) -> Option<EpochHeight> {
-    let prev_epoch_end: CryptoHash = store.get_ser(DBCol::BlockMisc, CLOUD_PREV_EPOCH_END_KEY)?;
+    let prev_epoch_end = store.cloud_archival_store().writer_prev_epoch_end()?;
     let block_info = store.epoch_store().get_block_info(&prev_epoch_end).ok()?;
     let epoch_info = store.epoch_store().get_epoch_info(block_info.epoch_id()).ok()?;
     Some(epoch_info.epoch_height())
@@ -123,13 +118,84 @@ fn maybe_get_block_header<T: ChainStoreAccess>(
     }
 }
 
+/// A shard's state at the sync block is reachable once the epoch holds this many new chunks
+/// in it, which is what makes the sync block the one to sync from.
+const NEW_CHUNKS_PER_SHARD: u8 = 2;
+
+/// Adds a header's new chunks to a running per-shard count, which stops at the threshold.
+fn count_new_chunks(num_new_chunks: &mut [u8], header: &BlockHeader) {
+    for (num_new_chunks, new_chunk) in num_new_chunks.iter_mut().zip(header.chunk_mask().iter()) {
+        if *new_chunk && *num_new_chunks < NEW_CHUNKS_PER_SHARD {
+            *num_new_chunks += 1;
+        }
+    }
+}
+
+/// Whether every shard reached the threshold.
+fn every_shard_has_enough_new_chunks(num_new_chunks: &[u8]) -> bool {
+    num_new_chunks.iter().all(|num_chunks| *num_chunks >= NEW_CHUNKS_PER_SHARD)
+}
+
 fn has_enough_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<bool> {
     let Some(num_new_chunks) = get_state_sync_new_chunks(store, block_hash) else {
         // This might happen in the case of epoch sync where we save individual headers without having all
         // headers that belong to the epoch.
         return None;
     };
-    Some(num_new_chunks.iter().all(|num_chunks| *num_chunks >= 2))
+    Some(every_shard_has_enough_new_chunks(&num_new_chunks))
+}
+
+/// The epoch's first block, walking back along the final chain from `last_final`, which must
+/// belong to `epoch_id`.
+fn first_block_of_epoch<T: ChainStoreAccess>(
+    chain_store: &T,
+    last_final: Arc<BlockHeader>,
+    epoch_id: &EpochId,
+) -> Result<Arc<BlockHeader>, Error> {
+    let mut first = last_final;
+    loop {
+        let prev = chain_store.get_block_header(first.prev_hash())?;
+        if prev.epoch_id() != epoch_id || prev.height() == chain_store.get_genesis_height() {
+            return Ok(first);
+        }
+        first = prev;
+    }
+}
+
+/// Records the epoch's first block as the sync hash, once it is final.
+///
+/// The non-spice rule below waits for two new chunks in every shard, because a chunk that is
+/// missing leaves that shard's state trailing the previous epoch, so an earlier block would
+/// not be a well-defined anchor for every shard. Spice blocks can miss chunks too, but the
+/// chunk executor applies every shard at every block and treats a missing chunk as an empty
+/// one - no transactions, incoming receipts still processed. So every shard advances at every
+/// height, and every (block, shard) gets an execution result that a later block certifies.
+/// That leaves nothing for the non-spice rule to protect against: the epoch's first block is
+/// the earliest well-defined anchor, and state sync no longer waits several blocks into the
+/// epoch. If spice ever stops executing missing chunks, this rule has to change with it.
+///
+/// Finality still matters: the sync hash must not move under a reorg, so the block is recorded
+/// only once `last_final_block` has reached this epoch.
+fn on_new_spice_header<T: ChainStoreAccess>(
+    chain_store: &T,
+    store_update: &mut StoreUpdate,
+    header: &BlockHeader,
+) -> Result<(), Error> {
+    let epoch_id = header.epoch_id();
+    let Some(last_final) = maybe_get_block_header(chain_store, header.last_final_block())? else {
+        return Ok(());
+    };
+    if last_final.epoch_id() != epoch_id {
+        // Finality has not reached this epoch yet, so its first block is not final.
+        return Ok(());
+    }
+    if last_final.height() == chain_store.get_genesis_height() {
+        return Ok(());
+    }
+    let first = first_block_of_epoch(chain_store, last_final, epoch_id)?;
+    store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), first.hash());
+    store_update.delete_all(DBCol::StateSyncNewChunks);
+    Ok(())
 }
 
 /// Save num new chunks info and store the state sync hash if it has been found. We store it only
@@ -142,6 +208,10 @@ fn on_new_header<T: ChainStoreAccess>(
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
 ) -> Result<(), Error> {
+    if header.is_spice() {
+        return on_new_spice_header(chain_store, store_update, header);
+    }
+
     let done = save_epoch_new_chunks(chain_store, store_update, header);
     if !done {
         return Ok(());
@@ -191,6 +261,64 @@ fn on_new_header<T: ChainStoreAccess>(
         }
         sync = sync_prev;
     }
+}
+
+/// The epoch's sync block derived from its own blocks, for a store that never recorded it.
+/// `update_sync_hashes` skips a header whose prev is absent, so a node that took the epoch's
+/// headers out of order carries no row however far its final head runs.
+///
+/// Applies the same rule as `save_epoch_new_chunks`, counting from the epoch's first block to
+/// its last, and stops at the final head, above which a block can still be dropped. `None`
+/// while the chain cannot name the block yet. Under spice the rule is just the epoch's first
+/// block, so the walk ends immediately.
+pub fn derive_epoch_sync_hash(
+    chain_store: &ChainStoreAdapter,
+    old_epoch_end: &CryptoHash,
+) -> Result<Option<CryptoHash>, Error> {
+    let final_height = chain_store.final_head()?.height;
+    let Some(mut block_hash) = next_final_block(chain_store, old_epoch_end, final_height)? else {
+        return Ok(None);
+    };
+    let first_header = chain_store.get_block_header(&block_hash)?;
+    let epoch_id = *first_header.epoch_id();
+    if first_header.is_spice() {
+        // Spice takes the epoch's first block, and `next_final_block` already held it to the
+        // final head. See `on_new_spice_header`.
+        return Ok(Some(block_hash));
+    }
+    // The epoch's first block counts as none, whatever its own mask says, which is what
+    // `on_new_epoch` stores for it.
+    let mut num_new_chunks = vec![0u8; first_header.chunk_mask().len()];
+    while let Some(next_hash) = next_final_block(chain_store, &block_hash, final_height)? {
+        block_hash = next_hash;
+        let header = chain_store.get_block_header(&block_hash)?;
+        // The count belongs to one epoch, so an epoch that ends without covering every
+        // shard has no sync block, the same as `on_new_epoch` resetting the count.
+        if header.epoch_id() != &epoch_id {
+            return Ok(None);
+        }
+        count_new_chunks(&mut num_new_chunks, &header);
+        if every_shard_has_enough_new_chunks(&num_new_chunks) {
+            // This block is the first to reach the threshold, and the sync block is the
+            // one after it.
+            return next_final_block(chain_store, &block_hash, final_height);
+        }
+    }
+    Ok(None)
+}
+
+/// The block after `block_hash`, while `block_hash` is below the final head. The chain always
+/// holds the block after a final one, and above the final head a block can still be dropped, so
+/// two nodes would read different ones.
+fn next_final_block(
+    chain_store: &ChainStoreAdapter,
+    block_hash: &CryptoHash,
+    final_height: BlockHeight,
+) -> Result<Option<CryptoHash>, Error> {
+    if chain_store.get_block_height(block_hash)? >= final_height {
+        return Ok(None);
+    }
+    Ok(Some(chain_store.get_next_block_hash(block_hash)?))
 }
 
 /// Updates information in the DB related to calculating the correct "sync_hash" for this header's epoch,
@@ -279,6 +407,27 @@ impl Chain {
         Ok(self.chain_store.get_current_epoch_sync_hash(header.epoch_id()))
     }
 
+    /// Whether this node's header chain shows the chunks of the sync block `sync_hash` certified
+    /// by a final block.
+    ///
+    /// Always `true` without spice.
+    pub fn is_sync_block_certified_by_final_block(
+        &self,
+        sync_hash: &CryptoHash,
+    ) -> Result<bool, Error> {
+        let sync_header = self.get_block_header(sync_hash)?;
+        if !sync_header.is_spice() {
+            return Ok(true);
+        }
+        let header_head = self.get_block_header(&self.header_head()?.last_block_hash)?;
+
+        Ok(maybe_get_block_header(&self.chain_store, header_head.last_final_block())?.is_some_and(
+            |last_final| {
+                last_final.prev_last_certified_block_epoch_id() == Some(sync_header.epoch_id())
+            },
+        ))
+    }
+
     /// Select the block hash we are using to sync state. It will sync with the state before applying the
     /// content of such block.
     pub fn find_sync_hash(&self) -> Result<Option<CryptoHash>, Error> {
@@ -307,12 +456,18 @@ impl Chain {
     ///
     ///  - set_state_finalize upon completing state sync
     ///  - collect_incoming_receipts_from_chunks when processing blocks after state sync
+    ///
+    /// Under spice it returns the certification window instead.
     pub fn get_extra_sync_block_hashes(&self, sync_prev_hash: &CryptoHash) -> Vec<CryptoHash> {
         // Get the sync prev block. It's possible that the block is not yet available.
         // It's ok because we will retry this method later.
         let Ok(sync_prev_block) = self.get_block(&sync_prev_hash) else {
             return vec![];
         };
+
+        if sync_prev_block.header().is_spice() {
+            return self.get_spice_certification_window_hashes(&sync_prev_block);
+        }
 
         let Some(min_height_included) = sync_prev_block.chunks().min_height_included() else {
             tracing::warn!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
@@ -336,5 +491,25 @@ impl Chain {
             next_hash = *next_header.prev_hash();
         }
         extra_block_hashes
+    }
+
+    fn get_spice_certification_window_hashes(&self, sync_prev_block: &Block) -> Vec<CryptoHash> {
+        let window = certification_window(
+            &self.chain_store.store().chain_store(),
+            self.epoch_manager.as_ref(),
+            sync_prev_block.header().prev_hash(),
+        );
+        match window {
+            Ok(CertificationWindow::Complete(window)) => window,
+            // The missing body is downloaded next, and the next walk goes on past it.
+            Ok(CertificationWindow::MissingBody { mut known, missing }) => {
+                known.push(missing);
+                known
+            }
+            Err(err) => {
+                tracing::warn!(target: "sync", ?err, "cannot walk the spice certification window");
+                vec![]
+            }
+        }
     }
 }

@@ -13,14 +13,28 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-borsh.workspace = true
 clap.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
 
-near-client.workspace = true
+parking_lot.workspace = true
 
-nearcore.workspace = true
+near-async.workspace = true
+near-chain.workspace = true
+near-client.workspace = true
+near-client-primitives.workspace = true
+near-epoch-manager.workspace = true
+near-network.workspace = true
+near-o11y.workspace = true
+near-jsonrpc.workspace = true
+near-jsonrpc-primitives.workspace = true
+
+nearcore = { workspace = true, features = ["json_rpc"] }
 near-chain-configs.workspace = true
 near-primitives.workspace = true
 near-store.workspace = true
+
+[features]
+# Under this feature the client sender of `near_jsonrpc::start_http` has one more message,
+# so `ReaderNodeActor` must implement its handler.
+sandbox = ["near-jsonrpc/sandbox", "near-client-primitives/sandbox", "nearcore/sandbox"]

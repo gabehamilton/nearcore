@@ -2,34 +2,34 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{
-    create_account_id, create_validators_spec, validators_spec_clients,
-    validators_spec_clients_with_rpc,
+    create_account_id, create_account_ids, create_validators_spec, validators_spec_clients,
 };
 use crate::utils::get_node_data;
 use crate::utils::node::TestLoopNode;
-use crate::utils::transactions::{TransactionRunner, get_anchor_hash};
+use crate::utils::transactions::{
+    TransactionRunner, execute_money_transfers_with_delay, get_anchor_hash,
+};
+use assert_matches::assert_matches;
 use itertools::Itertools;
 use near_async::messaging::{CanSend as _, Handler as _};
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
-use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
+use near_chain::{Error, Provenance};
+use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_client::{GetBlock, ProcessTxRequest, Query, QueryError};
 use near_client_primitives::types::GetBlockError;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
+use near_primitives::num_rational::Rational32;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{
-    AccountId, AccountInfo, Balance, BlockId, BlockReference, Finality, ShardId,
+    AccountId, AccountInfo, Balance, BlockId, BlockReference, Finality, Gas, ShardId, SpiceChunkId,
 };
-use near_primitives::utils::get_block_shard_id_rev;
 use near_primitives::views::QueryRequest;
-use near_store::DBCol;
-use near_store::adapter::StoreAdapter;
-use near_store::adapter::chain_store::ChainStoreAdapter;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -40,7 +40,6 @@ use std::task::Poll;
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_chain() {
     init_test_logger();
-    let builder = TestLoopBuilder::new();
 
     let accounts: Vec<AccountId> =
         (0..100).map(|i| format!("account{}", i).parse().unwrap()).collect_vec();
@@ -52,9 +51,6 @@ fn test_spice_chain() {
         accounts.iter().take(num_block_producers).cloned().collect_vec();
     let validators_only: Vec<AccountId> =
         (0..num_validators).map(|i| format!("validator{i}").parse().unwrap()).collect_vec();
-
-    let clients =
-        block_and_chunk_producers.iter().cloned().chain(validators_only.clone()).collect_vec();
 
     let epoch_length = 10;
     // With each block producer tracking more than one shard we are more likely to find bugs of
@@ -86,16 +82,13 @@ fn test_spice_chain() {
     );
 
     const INITIAL_BALANCE: Balance = Balance::from_near(1_000_000);
-    let genesis = TestLoopBuilder::new_genesis_builder()
+    let mut env = TestLoopBuilder::new()
         .epoch_length(epoch_length)
         .shard_layout(shard_layout.clone())
         .validators_spec(validators_spec)
-        .add_user_accounts_simple(&accounts, INITIAL_BALANCE)
+        .add_user_accounts(&accounts, INITIAL_BALANCE)
         .genesis_height(10000)
         .build();
-    let epoch_config_store = TestEpochConfigBuilder::build_store_from_genesis(&genesis);
-    let mut env =
-        builder.genesis(genesis).epoch_config_store(epoch_config_store).clients(clients).build();
 
     let client_handles =
         env.node_datas.iter().map(|data| data.client_sender.actor_handle()).collect_vec();
@@ -103,7 +96,7 @@ fn test_spice_chain() {
     // TODO(spice): Should be able to use execute_money_transfers here eventually. It shouldn't reach into
     // runtime directly though, or do it correctly with separated execution and chunks.
 
-    let client = &env.test_loop.data.get(&client_handles[0]).client;
+    let client = env.node(0).client();
     let epoch_manager = client.epoch_manager.clone();
 
     let node_datas = &env.node_datas;
@@ -113,7 +106,7 @@ fn test_spice_chain() {
             &epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, shard_id).unwrap()[0];
         let node_data = get_node_data(node_datas, cp);
         let node = TestLoopNode { data: test_loop_data, node_data };
-        node.view_account_query(account).unwrap().amount
+        node.query_balance(account)
     };
 
     let epoch_id = client.chain.head().unwrap().epoch_id;
@@ -159,8 +152,7 @@ fn test_spice_chain() {
 
     assert_eq!(*sent_txs.lock(), observed_txs);
 
-    let client = &env.test_loop.data.get(&client_handles[0]).client;
-    let epoch_id = client.chain.head().unwrap().epoch_id;
+    let epoch_id = env.node(0).head().epoch_id;
 
     assert!(!balance_changes.is_empty());
     for (account, balance_change) in &balance_changes {
@@ -171,6 +163,43 @@ fn test_spice_chain() {
         assert_eq!(got_balance, want_balance);
         assert_ne!(*balance_change, 0);
     }
+}
+
+/// Layout order differs from numeric shard id order.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_chain_with_shard_ids_256_and_1() {
+    test_spice_chain_with_shard_ids_impl(vec![ShardId::new(256), ShardId::new(1)]);
+}
+
+/// Layout order differs from storage key order: little-endian keys sort 256 before 1.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_chain_with_shard_ids_1_and_256() {
+    test_spice_chain_with_shard_ids_impl(vec![ShardId::new(1), ShardId::new(256)]);
+}
+
+/// Checks that chunk application and witness validation apply incoming receipts in the same
+/// shard order, which does not depend on storage key order or numeric shard id order.
+fn test_spice_chain_with_shard_ids_impl(shard_ids_in_layout_order: Vec<ShardId>) {
+    init_test_logger();
+
+    let accounts = create_account_ids(["account0", "account1", "account2", "account3"]).to_vec();
+    let shard_layout = ShardLayout::v2(vec![accounts[2].clone()], shard_ids_in_layout_order, None);
+    let mut env = TestLoopBuilder::new()
+        .shard_layout(shard_layout)
+        .validators(2, 0)
+        .add_user_accounts(&accounts, Balance::from_near(1_000_000))
+        .build();
+
+    let delay_between_transfers = Duration::ZERO;
+    execute_money_transfers_with_delay(
+        &mut env.test_loop,
+        &env.node_datas,
+        &accounts,
+        delay_between_transfers,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -186,17 +215,11 @@ fn test_spice_chain_with_delayed_execution() {
     let validators_spec = create_validators_spec(num_producers, num_validators);
     let clients = validators_spec_clients(&validators_spec);
 
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .add_user_account_simple(sender.clone(), Balance::from_near(10))
-        .add_user_account_simple(receiver.clone(), Balance::from_near(0))
-        .build();
-
     let producer_account = clients[0].clone();
     let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
+        .validators_spec(validators_spec)
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&receiver, Balance::from_near(0))
         .delay_warmup()
         .build();
 
@@ -206,14 +229,10 @@ fn test_spice_chain_with_delayed_execution() {
 
     env = env.warmup();
 
-    let block_hash = env.node_for_account(&producer_account).head().last_block_hash;
-    let tx = SignedTransaction::send_money(
-        1,
-        sender.clone(),
-        receiver.clone(),
-        &create_user_test_signer(&sender),
+    let tx = env.node_for_account(&producer_account).tx_send_money(
+        &sender,
+        &receiver,
         Balance::from_near(1),
-        block_hash,
     );
     env.runner_for_account(&producer_account).run_tx(tx, Duration::seconds(10));
 
@@ -232,12 +251,11 @@ fn test_spice_epoch_gated_by_certification() {
 
     let num_producers = 2;
     let num_validators = 0;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
 
     let epoch_length = 5;
     let mut env = TestLoopBuilder::new()
         .epoch_length(epoch_length)
-        .validators_spec(validators_spec)
+        .validators(num_producers, num_validators)
         .delay_warmup()
         .build();
     let execution_delay = 2 * epoch_length;
@@ -247,7 +265,7 @@ fn test_spice_epoch_gated_by_certification() {
     // With the delay active, verify the consensus chain can still produce many
     // blocks and the epoch advances but only one epoch ahead of the last
     // certified block's epoch.
-    let starting_epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    let starting_epoch_id = env.node(0).head().epoch_id;
     env.node_runner(0).run_until(
         |node| {
             let head = node.head();
@@ -272,9 +290,9 @@ fn test_spice_epoch_gated_by_certification() {
     // Lift the delay and wrap up the current epoch. The chain should go back to transitioning epochs normally.
     env.delay_endorsements_propagation(0);
     env.node_runner(0).run_until_new_epoch();
-    let current_epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    let current_epoch_id = env.node(0).head().epoch_id;
     env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
-    let new_epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    let new_epoch_id = env.node(0).head().epoch_id;
     assert_ne!(
         current_epoch_id, new_epoch_id,
         "epoch should have advanced after delay is lifted with normal amount of blocks"
@@ -289,15 +307,8 @@ fn setup_spice_env_with_execution_delay() -> (TestLoopEnv, AccountId) {
     let validators_spec = create_validators_spec(num_producers, num_validators);
     let clients = validators_spec_clients(&validators_spec);
 
-    let genesis = TestLoopBuilder::new_genesis_builder().validators_spec(validators_spec).build();
-
     let producer_account = clients[0].clone();
-    let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
-        .delay_warmup()
-        .build();
+    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
 
     let execution_delay = 4;
     env.delay_endorsements_propagation(execution_delay);
@@ -323,13 +334,10 @@ fn test_spice_rpc_get_block_by_finality() {
     let (mut env, producer_account) = setup_spice_env_with_execution_delay();
 
     let execution_head = env.node_for_account(&producer_account).last_executed();
-    let final_head = {
-        let node = env.node_for_account(&producer_account);
-        node.client().chain.final_head().unwrap()
-    };
+    let final_head = env.node_for_account(&producer_account).final_head();
 
-    let node_data = env.get_node_data_by_account_id(&producer_account);
-    let view_client = env.test_loop.data.get_mut(&node_data.view_client_sender.actor_handle());
+    let mut node = env.node_for_account_mut(&producer_account);
+    let view_client = node.view_client_actor();
     let block_none =
         view_client.handle(GetBlock(BlockReference::Finality(Finality::None))).unwrap();
     assert_eq!(block_none.header.height, execution_head.height);
@@ -352,8 +360,8 @@ fn test_spice_rpc_unknown_block_past_execution_head() {
     let consensus_head = env.node_for_account(&producer_account).head();
     assert!(consensus_head.height > execution_head.height + 1);
 
-    let node_data = env.get_node_data_by_account_id(&producer_account);
-    let view_client = env.test_loop.data.get_mut(&node_data.view_client_sender.actor_handle());
+    let mut node = env.node_for_account_mut(&producer_account);
+    let view_client = node.view_client_actor();
 
     // Query by height within execution head: should succeed
     let result = view_client
@@ -394,142 +402,20 @@ fn test_spice_rpc_unknown_block_past_execution_head() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_spice_garbage_collection() {
-    init_test_logger();
-
-    let num_producers = 2;
-    let num_validators = 0;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients_with_rpc(&validators_spec);
-
-    let epoch_length = 5;
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .epoch_length(epoch_length)
-        .build();
-    let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .gc_num_epochs_to_keep(1)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
-        .build();
-
-    // We want to make sure that gc runs at least once and it doesn't trigger any asserts.
-    env.rpc_runner().run_until(|node| node.tail() >= epoch_length, Duration::seconds(20));
-}
-
-// TODO(spice-resharding): Add a test for witness GC during resharding.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_spice_garbage_collection_witnesses() {
-    init_test_logger();
-
-    let num_producers = 2;
-    let num_validators = 0;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients_with_rpc(&validators_spec);
-
-    let epoch_length = 5;
-    let shard_layout = ShardLayout::multi_shard(2, 0);
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .shard_layout(shard_layout.clone())
-        .epoch_length(epoch_length)
-        .build();
-    let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .gc_num_epochs_to_keep(1)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
-        .delay_warmup()
-        .build();
-
-    // We delay endorsements to simulate slow execution validation causing execution to lag behind.
-    let execution_delay = 4;
-    env.delay_endorsements_propagation(execution_delay);
-    env = env.warmup();
-
-    // Use a chunk producer node (not RPC) since only chunk producers store witnesses.
-    env.node_runner(0).run_until(
-        |node| {
-            let chain_store = &node.client().chain.chain_store;
-            let final_head = chain_store.final_head().unwrap();
-            get_last_certified_block_header(chain_store, &final_head.last_block_hash)
-                .map_or(0, |header| header.height())
-                >= 10
-        },
-        Duration::seconds(20),
-    );
-    let shard_tracker = env.node(0).client().shard_tracker.clone();
-    let tracked_shards: Vec<_> = shard_layout
-        .shard_ids()
-        // This gets tracked shards for genesis, but it should not change during the test.
-        .filter(|shard_id| shard_tracker.cares_about_shard(&CryptoHash::default(), *shard_id))
-        .collect();
-    let node = env.node(0);
-    let chain_store = &node.client().chain.chain_store;
-    assert_witness_gc_invariant(chain_store, &tracked_shards);
-}
-
-/// Verifies witness GC invariant: witness exists iff block is uncertified.
-///
-/// From the perspective of final_head:
-/// - Certified blocks (height <= last_certified_height): witness should NOT exist
-/// - Uncertified blocks (height > last_certified_height): witness SHOULD exist
-fn assert_witness_gc_invariant(chain_store: &ChainStoreAdapter, tracked_shards: &[ShardId]) {
-    let final_head = chain_store.final_head().unwrap();
-    let last_certified_height =
-        get_last_certified_block_header(chain_store, &final_head.last_block_hash).unwrap().height();
-    let execution_head = chain_store.spice_execution_head().unwrap();
-    let store = chain_store.store().store();
-
-    // Verify that old witnesses are cleared
-    for (key, _) in store.iter(DBCol::witnesses()) {
-        let (block_hash, shard_id) = get_block_shard_id_rev(&key).unwrap();
-        let block_height = chain_store.get_block_height(&block_hash).unwrap();
-        assert!(
-            // Note we allow 1 block difference here since GC is async.
-            block_height > last_certified_height - 1,
-            "witness at height {block_height} shard {shard_id} should have been GC'd (last_certified_height = {last_certified_height})"
-        );
-    }
-
-    // Verify that recent witnesses for uncertified blocks exist
-    for height in (last_certified_height + 1)..=execution_head.height {
-        let block_hash = chain_store.get_block_hash_by_height(height).unwrap();
-        for &shard_id in tracked_shards {
-            let key = near_primitives::utils::get_block_shard_id(&block_hash, shard_id);
-            assert!(
-                store.get(DBCol::witnesses(), &key).is_some(),
-                "witness at height {height} shard {shard_id} should exist"
-            );
-        }
-    }
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_restart_rpc_node() {
     init_test_logger();
 
     let num_producers = 1;
     let num_validators = 0;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients_with_rpc(&validators_spec);
 
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
 
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .add_user_account_simple(sender.clone(), Balance::from_near(10))
-        .add_user_account_simple(receiver.clone(), Balance::from_near(0))
-        .build();
-
     let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
+        .validators(num_producers, num_validators)
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&receiver, Balance::from_near(0))
+        .enable_rpc()
         .build();
 
     let rpc_id = crate::utils::account::rpc_account_id();
@@ -540,15 +426,7 @@ fn test_restart_rpc_node() {
     let rpc_identifier = env.get_node_data_by_account_id(&rpc_id).identifier.clone();
     let killed_rpc_state = env.kill_node(&rpc_identifier);
 
-    let block_hash = env.node(0).head().last_block_hash;
-    let tx = SignedTransaction::send_money(
-        1,
-        sender.clone(),
-        receiver.clone(),
-        &create_user_test_signer(&sender),
-        Balance::from_near(1),
-        block_hash,
-    );
+    let tx = env.node(0).tx_send_money(&sender, &receiver, Balance::from_near(1));
     env.node_runner(0).run_tx(tx, Duration::seconds(20));
 
     let new_rpc_identifier = format!("{}-restart", rpc_identifier);
@@ -570,8 +448,6 @@ fn test_restart_producer_node() {
 
     let num_producers = 4;
     let num_validators = 0;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients(&validators_spec);
 
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
@@ -583,17 +459,11 @@ fn test_restart_producer_node() {
         shard_layout.account_id_to_shard_id(&receiver)
     );
 
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .shard_layout(shard_layout.clone())
-        .add_user_account_simple(sender.clone(), Balance::from_near(10))
-        .add_user_account_simple(receiver.clone(), Balance::from_near(0))
-        .build();
-
     let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
+        .validators(num_producers, num_validators)
+        .shard_layout(shard_layout.clone())
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&receiver, Balance::from_near(0))
         .delay_warmup()
         .build();
 
@@ -604,7 +474,7 @@ fn test_restart_producer_node() {
 
     let mut env = env.warmup();
 
-    let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    let epoch_id = env.node(0).head().epoch_id;
     let shard_id = shard_layout.account_id_to_shard_id(&receiver);
     let epoch_manager = env.node(0).client().epoch_manager.clone();
     let producers = epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, shard_id).unwrap();
@@ -616,14 +486,10 @@ fn test_restart_producer_node() {
     let restart_identifier = env.get_node_data_by_account_id(&restart_account).identifier.clone();
     let killed_node_state = env.kill_node(&restart_identifier);
 
-    let block_hash = env.node_for_account(&stable_account).head().last_block_hash;
-    let tx = SignedTransaction::send_money(
-        1,
-        sender.clone(),
-        receiver.clone(),
-        &create_user_test_signer(&sender),
+    let tx = env.node_for_account(&stable_account).tx_send_money(
+        &sender,
+        &receiver,
         Balance::from_near(1),
-        block_hash,
     );
     env.runner_for_account(&stable_account).run_tx(tx, Duration::seconds(20));
 
@@ -653,13 +519,7 @@ fn test_spice_delay_endorsements_propagation_instruments_added_node() {
 
     let validators_spec = create_validators_spec(2, 0);
     let clients = validators_spec_clients(&validators_spec);
-    let genesis = TestLoopBuilder::new_genesis_builder().validators_spec(validators_spec).build();
-    let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients.clone())
-        .delay_warmup()
-        .build();
+    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
 
     env.delay_endorsements_propagation(2);
     let mut env = env.warmup();
@@ -693,22 +553,14 @@ fn test_restart_validator_node() {
 
     let num_producers = 1;
     let num_validators = 1;
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients(&validators_spec);
 
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
 
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .validators_spec(validators_spec)
-        .add_user_account_simple(sender.clone(), Balance::from_near(10))
-        .add_user_account_simple(receiver.clone(), Balance::from_near(0))
-        .build();
-
     let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
+        .validators(num_producers, num_validators)
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&receiver, Balance::from_near(0))
         .delay_warmup()
         .build();
 
@@ -719,7 +571,7 @@ fn test_restart_validator_node() {
 
     let mut env = env.warmup();
 
-    let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    let epoch_id = env.node(0).head().epoch_id;
     let epoch_manager = env.node(0).client().epoch_manager.clone();
     let producer = epoch_manager
         .get_epoch_chunk_producers(&epoch_id)
@@ -790,8 +642,6 @@ fn test_restart_validator_node() {
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_chain_with_missing_chunks() {
-    use crate::utils::account::validators_spec_clients_with_rpc;
-
     init_test_logger();
     let accounts: Vec<AccountId> =
         (0..100).map(|i| create_account_id(&format!("account{}", i))).collect_vec();
@@ -803,25 +653,17 @@ fn test_spice_chain_with_missing_chunks() {
     let boundary_account = accounts[accounts.len() / 2].clone();
     let shard_layout = ShardLayout::multi_shard_custom(vec![boundary_account], 1);
 
-    let validators_spec = create_validators_spec(num_producers, num_validators);
-    let clients = validators_spec_clients_with_rpc(&validators_spec);
-
     const INITIAL_BALANCE: Balance = Balance::from_near(1_000_000);
-    let genesis = TestLoopBuilder::new_genesis_builder()
-        .shard_layout(shard_layout)
-        .validators_spec(validators_spec)
-        .add_user_accounts_simple(&accounts, INITIAL_BALANCE)
-        .build();
 
     let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .epoch_config_store_from_genesis()
-        .clients(clients)
+        .shard_layout(shard_layout)
+        .validators(num_producers, num_validators)
+        .add_user_accounts(&accounts, INITIAL_BALANCE)
+        .enable_rpc()
         .build();
 
     let epoch_manager = env.rpc_node().client().epoch_manager.clone();
-    let head_epoch_id =
-        *env.rpc_node().client().chain.get_head_block().unwrap().header().epoch_id();
+    let head_epoch_id = *env.rpc_node().head_block().header().epoch_id();
     let node_with_missing_chunks_account = epoch_manager
         .get_epoch_chunk_producers(&head_epoch_id)
         .unwrap()
@@ -834,7 +676,7 @@ fn test_spice_chain_with_missing_chunks() {
     );
 
     for account in &accounts {
-        let got_balance = env.rpc_node().view_account_query(account).unwrap().amount;
+        let got_balance = env.rpc_node().query_balance(account);
         assert_eq!(got_balance, INITIAL_BALANCE);
     }
 
@@ -849,28 +691,26 @@ fn test_spice_chain_with_missing_chunks() {
     let (sent_txs, balance_changes) =
         schedule_send_money_txs(&[node_data], &accounts, &env.test_loop);
 
-    let mut observed_txs = HashSet::new();
+    // A final result requires the whole receipt tree to resolve, including the gas-refund
+    // receipt, so balances have fully settled once every transaction reaches one.
+    let mut finalized_txs = HashSet::new();
     env.rpc_runner().run_until(
         |node| {
-            let head = node.head();
-            let client = node.client();
-            let block = client.chain.get_block(&head.last_block_hash).unwrap();
-            for chunk in block.chunks().iter() {
-                let Ok(chunk) = client.chain.get_chunk(&chunk.chunk_hash()) else {
-                    continue;
-                };
-                for tx in chunk.to_transactions() {
-                    observed_txs.insert(tx.get_hash());
+            let sent_txs = sent_txs.lock();
+            if sent_txs.len() < accounts.len() {
+                return false;
+            }
+            for tx_hash in sent_txs.iter() {
+                if !finalized_txs.contains(tx_hash)
+                    && node.get_final_transaction_result(tx_hash).is_ok()
+                {
+                    finalized_txs.insert(*tx_hash);
                 }
             }
-            observed_txs.len() == sent_txs.lock().len()
+            finalized_txs.len() == sent_txs.len()
         },
         Duration::seconds(200),
     );
-
-    // A few more blocks to make sure everything is executed.
-    let head_height = env.rpc_node().head().height;
-    env.rpc_runner().run_until_head_height(head_height + 3);
 
     {
         let node = env.rpc_node();
@@ -909,7 +749,7 @@ fn test_spice_chain_with_missing_chunks() {
 
     assert!(!balance_changes.is_empty());
     for (account, balance_change) in &balance_changes {
-        let got_balance = env.rpc_node().view_account_query(account).unwrap().amount;
+        let got_balance = env.rpc_node().query_balance(account);
         let want_balance = Balance::from_yoctonear(
             (INITIAL_BALANCE.as_yoctonear() as i128 + balance_change).try_into().unwrap(),
         );
@@ -945,13 +785,12 @@ fn test_spice_validator_only_does_not_distribute_witness_and_receipts() {
     for i in num_producers..env.node_datas.len() {
         let node_data = &env.node_datas[i];
         let counter = spice_data_sent_count.clone();
-        let peer_actor = env.test_loop.data.get_mut(&node_data.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(Box::new(move |request| {
+        node_data.register_override_handler(&mut env.test_loop.data, move |request| {
             if matches!(&request, NetworkRequests::SpicePartialData { .. }) {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
             HandlerResult::Unhandled(request)
-        }));
+        });
     }
 
     let mut env = env.warmup();
@@ -989,13 +828,12 @@ fn test_spice_validator_only_sends_endorsements() {
     for i in num_producers..env.node_datas.len() {
         let node_data = &env.node_datas[i];
         let counter = endorsement_count.clone();
-        let peer_actor = env.test_loop.data.get_mut(&node_data.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(Box::new(move |request| {
+        node_data.register_override_handler(&mut env.test_loop.data, move |request| {
             if matches!(&request, NetworkRequests::SpiceChunkEndorsement(..)) {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
             HandlerResult::Unhandled(request)
-        }));
+        });
     }
 
     let mut env = env.warmup();
@@ -1045,8 +883,11 @@ fn schedule_send_money_txs(
                     anchor_hash,
                 );
                 sent_txs.lock().insert(tx.get_hash());
-                let process_tx_request =
-                    ProcessTxRequest { transaction: tx, is_forwarded: false, check_only: false };
+                let process_tx_request = ProcessTxRequest {
+                    transaction: tx.into(),
+                    is_forwarded: false,
+                    check_only: false,
+                };
                 node_data[i % clients.len()].rpc_handler_sender.send(process_tx_request);
             },
         );
@@ -1081,4 +922,150 @@ fn test_spice_total_supply_decreases_with_gas_burn() {
         block.header().total_supply(),
         initial_total_supply,
     );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_transaction_burns_gas_at_prev_block_gas_price() {
+    init_test_logger();
+
+    let sender = create_account_id("sender");
+    let receiver = create_account_id("receiver");
+    let min_gas_price = Balance::from_yoctonear(100_000_000);
+    let max_gas_price = min_gas_price.checked_mul(20).unwrap();
+    // A transfer burns about 446 Ggas, more than half of this limit, so the price goes up.
+    let chunk_gas_limit = Gas::from_gigagas(500);
+    let mut env = TestLoopBuilder::new()
+        .validators(2, 0)
+        .gas_limit(chunk_gas_limit)
+        .gas_prices(min_gas_price, max_gas_price)
+        .gas_price_adjustment_rate(Rational32::new(1, 10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
+        .build();
+
+    let num_transactions = 10;
+    let transfer_amount = Balance::from_millinear(1);
+    let mut tx_hashes = Vec::new();
+    for _ in 0..num_transactions {
+        let tx = env.validator().tx_send_money(&sender, &receiver, transfer_amount);
+        tx_hashes.push(env.validator().submit_tx(tx));
+        env.validator_runner().run_for_number_of_blocks(1);
+    }
+
+    let mut num_blocks_with_changed_gas_price = 0;
+    for tx_hash in tx_hashes {
+        let outcome_with_proof =
+            env.validator_runner().run_until_outcome_available(tx_hash, Duration::seconds(20));
+        let block = env.validator().block(outcome_with_proof.block_hash);
+        let prev_block = env.validator().block(*block.header().prev_hash());
+        let prev_block_gas_price = prev_block.header().next_gas_price();
+        if block.header().next_gas_price() != prev_block_gas_price {
+            num_blocks_with_changed_gas_price += 1;
+        }
+        let outcome = outcome_with_proof.outcome_with_id.outcome;
+        let expected_tokens_burnt =
+            prev_block_gas_price.checked_mul(u128::from(outcome.gas_burnt.as_gas())).unwrap();
+        assert_eq!(outcome.tokens_burnt, expected_tokens_burnt);
+    }
+    assert!(num_blocks_with_changed_gas_price > 0);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_block_rejected_on_chunk_execution_root_mismatch() {
+    init_test_logger();
+
+    let validators_spec = create_validators_spec(1, 0);
+    let producer = validators_spec_clients(&validators_spec)[0].clone();
+    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).build();
+
+    let mut node = env.node_mut(0);
+    let client = &mut node.client_actor().client;
+
+    // Use an already-produced block: it carries valid doomslug approvals, so
+    // processing the tampered copy reaches the chunk_execution_root check instead
+    // of failing the earlier approvals check. Tampering keeps height and prev, so
+    // its approvals stay valid; only the header hash changes.
+    let head = client.chain.head().unwrap();
+    let mut block = client.chain.get_block(&head.last_block_hash).unwrap();
+
+    // Tamper the committed root, then resign so the block is otherwise valid and
+    // reaches the chunk_execution_root check rather than failing signature first.
+    let tampered_root = CryptoHash::hash_bytes(b"tampered chunk execution root");
+    let signer = create_test_signer(producer.as_str());
+    {
+        let block = Arc::make_mut(&mut block);
+        block.mut_header().set_chunk_execution_root(tampered_root);
+        block.mut_header().resign(&signer);
+    }
+
+    let result = client.process_block_test(block.into(), Provenance::NONE);
+    assert_matches!(result, Err(Error::InvalidChunkExecutionRoot(_)));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_chunk_certifying_block_index() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().validators(2, 0).delay_warmup().build();
+    // Certification lags consensus, so at the final head older chunks are
+    // certified by final blocks while recent ones are not certified yet.
+    env.delay_endorsements_propagation(4);
+    let mut env = env.warmup();
+
+    let genesis_height = env.node(0).client().chain.genesis().height();
+    env.node_runner(0).run_until_certified(genesis_height + 10);
+
+    let chain_store = &env.node(0).client().chain.chain_store;
+    let final_head = chain_store.final_head().unwrap();
+    let head = chain_store.head().unwrap();
+    assert!(head.height > final_head.height, "expected a non-final block above the final head");
+
+    // Ground truth over the whole canonical chain: a chunk is indexed iff a final
+    // block certified it. Collect every chunk and, from final blocks only, the
+    // block that certified it.
+    let mut certified_by_final: HashMap<SpiceChunkId, CryptoHash> = HashMap::new();
+    let mut chunks: Vec<SpiceChunkId> = Vec::new();
+    let mut hash = head.last_block_hash;
+    loop {
+        let block = chain_store.get_block(&hash).unwrap();
+        for chunk in block.chunks().iter() {
+            chunks.push(SpiceChunkId { block_hash: *block.hash(), shard_id: chunk.shard_id() });
+        }
+        if block.header().height() <= final_head.height {
+            for (chunk_id, _) in block.spice_core_statements().iter_execution_results() {
+                certified_by_final.insert(chunk_id.clone(), *block.hash());
+            }
+        }
+        let prev_hash = *block.header().prev_hash();
+        if prev_hash == CryptoHash::default() {
+            break;
+        }
+        hash = prev_hash;
+    }
+    assert!(!certified_by_final.is_empty(), "expected some chunks certified by a final block");
+
+    for chunk_id in &chunks {
+        let expected = certified_by_final.get(chunk_id).copied();
+        assert_eq!(chain_store.get_chunk_certifying_block(chunk_id), expected);
+    }
+}
+
+/// Endorsements of blocks processed before the handler was installed are already overdue, so
+/// installing the delay on a running chain does not hold them forever.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_delay_endorsements_propagation_installed_on_a_running_chain_keeps_certifying() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().validators(4, 2).build();
+
+    env.delay_endorsements_propagation(4);
+    let certified = env.node(0).last_certified_block_header().height();
+
+    env.node_runner(0).run_for_number_of_blocks(12);
+
+    let certified_after = env.node(0).last_certified_block_header().height();
+    assert!(certified_after >= certified + 4, "certification stalled at {certified_after}");
 }

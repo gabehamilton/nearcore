@@ -12,20 +12,20 @@ use near_chain::stateless_validation::processing_tracker::{
     ProcessingDoneTracker, ProcessingDoneWaiter,
 };
 use near_chain::types::Tip;
-use near_chain::{ChainGenesis, ChainStoreAccess, Provenance};
+use near_chain::{ChainGenesis, ChainStoreAccess, Error, Provenance};
 use near_chain_configs::{Genesis, GenesisConfig, ProtocolVersionCheckConfig};
 use near_chunks::client::ShardsManagerResponse;
 use near_chunks::test_utils::{MockClientAdapterForShardsManager, SynchronousShardsManagerAdapter};
 use near_client::ChunkValidationActor;
+use near_client::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use near_client::spice::chunk_executor_actor::testonly::TestonlySyncChunkExecutorActor;
-use near_client::spice::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, TryApplyChunksOutcome,
-};
 use near_client::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
+use near_client::spice::data_manager::ReceiptProofId;
 use near_client::{Client, DistributeStateWitnessRequest, RpcHandlerActor};
 use near_crypto::{InMemorySigner, Signer};
 use near_epoch_manager::shard_assignment::{account_id_to_shard_id, shard_id_to_uid};
-use near_network::client::ProcessTxResponse;
+use near_network::client::{ProcessTxResponse, SpiceChunkEndorsementMessage};
+use near_network::recv_permit::RecvMessagePermit;
 use near_network::shards_manager::ShardsManagerRequestFromNetwork;
 use near_network::test_utils::MockPeerManagerAdapter;
 use near_network::types::NetworkRequests;
@@ -41,8 +41,10 @@ use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use near_primitives::test_utils::create_test_signer;
-use near_primitives::transaction::{Action, FunctionCallAction, SignedTransaction};
-use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId};
+use near_primitives::transaction::{Action, ExecutionOutcomeWithIdAndProof, SignedTransaction};
+use near_primitives::types::{
+    AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId, StateRoot,
+};
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
@@ -210,7 +212,6 @@ impl TestEnv {
         let mut keep_going = true;
         while keep_going {
             keep_going = false;
-            // for network_adapter in network_adapters.iter() {
             for i in 0..network_adapters.len() {
                 let network_adapter = network_adapters.get(i).unwrap();
                 let _span =
@@ -233,6 +234,7 @@ impl TestEnv {
                             PartialEncodedChunk::from(partial_encoded_chunk);
                         let message = ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(
                             partial_encoded_chunk,
+                            RecvMessagePermit::none(),
                         );
                         self.shards_manager(&account_id).send(message);
                         None
@@ -243,6 +245,7 @@ impl TestEnv {
                         let message =
                             ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(
                                 forward,
+                                RecvMessagePermit::none(),
                             );
                         self.shards_manager(&account_id).send(message);
                         None
@@ -279,6 +282,7 @@ impl TestEnv {
                     ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                         partial_encoded_chunk_response: response,
                         received_time: Instant::now(),
+                        recv_permit: RecvMessagePermit::none(),
                     },
                 );
             }
@@ -296,6 +300,7 @@ impl TestEnv {
             ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                 partial_encoded_chunk_request: request.clone(),
                 route_back: CryptoHash::default(),
+                recv_permit: RecvMessagePermit::none(),
             },
         );
         let response = self.network_adapters[id].pop_most_recent();
@@ -320,9 +325,7 @@ impl TestEnv {
         while let Some(msg) = self.client_adapters[id].pop() {
             match msg.span_unwrap() {
                 ShardsManagerResponse::ChunkCompleted { partial_chunk, decoded_chunk } => {
-                    self.clients[id]
-                        .on_chunk_completed(partial_chunk, decoded_chunk, None)
-                        .unwrap();
+                    self.clients[id].on_chunk_completed(partial_chunk, decoded_chunk).unwrap();
                 }
                 ShardsManagerResponse::ChunkHeaderReadyForInclusion {
                     chunk_header,
@@ -549,6 +552,20 @@ impl TestEnv {
         self.clients[0].epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap()
     }
 
+    pub fn get_final_transaction_result(
+        &self,
+        tx_hash: &CryptoHash,
+    ) -> Result<FinalExecutionOutcomeView, Error> {
+        self.clients[0].chain.chain_store().get_final_transaction_result(tx_hash)
+    }
+
+    pub fn get_execution_outcome(
+        &self,
+        id: &CryptoHash,
+    ) -> Result<ExecutionOutcomeWithIdAndProof, Error> {
+        self.clients[0].chain.chain_store().get_execution_outcome(id)
+    }
+
     pub fn query_account(&mut self, account_id: AccountId) -> AccountView {
         let client = &self.clients[0];
         let head = client.chain.head().unwrap();
@@ -556,11 +573,8 @@ impl TestEnv {
         let shard_id =
             account_id_to_shard_id(client.epoch_manager.as_ref(), &account_id, &head.epoch_id)
                 .unwrap();
-        let shard_layout = client.epoch_manager.get_shard_layout(&head.epoch_id).unwrap();
-        let shard_index = shard_layout.get_shard_index(shard_id).unwrap();
         let shard_uid =
             shard_id_to_uid(client.epoch_manager.as_ref(), shard_id, &head.epoch_id).unwrap();
-        let last_chunk_header = &last_block.chunks()[shard_index];
 
         for i in 0..self.clients.len() {
             let tracks_shard = self.clients[i]
@@ -572,11 +586,12 @@ impl TestEnv {
                 )
                 .unwrap();
             if tracks_shard {
+                let state_root = state_root_at(&self.clients[i], &last_block, shard_uid);
                 let response = self.clients[i]
                     .runtime_adapter
                     .query(
                         shard_uid,
-                        &last_chunk_header.prev_state_root(),
+                        &state_root,
                         last_block.header().height(),
                         last_block.header().raw_timestamp(),
                         last_block.header().prev_hash(),
@@ -803,17 +818,18 @@ impl TestEnv {
         let response = self.rpc_handlers[0].process_tx(tx, false, false);
         // Check if the transaction got rejected
         match response {
-            ProcessTxResponse::NoResponse
+            ProcessTxResponse::Dropped
             | ProcessTxResponse::RequestRouted
             | ProcessTxResponse::ValidTx => (),
             ProcessTxResponse::InvalidTx(e) => return Err(e),
             ProcessTxResponse::DoesNotTrackShard => panic!("test setup is buggy"),
+            ProcessTxResponse::InternalError(err) => panic!("process_tx failed: {err}"),
         }
         let max_iters = 100;
         let tip = self.clients[0].chain.head().unwrap();
         for i in 0..max_iters {
             self.produce_block_simple(tip.height + i + 1);
-            if let Ok(outcome) = self.clients[0].chain.get_final_transaction_result(&tx_hash) {
+            if let Ok(outcome) = self.get_final_transaction_result(&tx_hash) {
                 return Ok(outcome);
             }
         }
@@ -827,12 +843,7 @@ impl TestEnv {
     /// deployed already.
     pub fn call_main(&mut self, account: &AccountId) -> FinalExecutionOutcomeView {
         let signer = InMemorySigner::test_signer(&account);
-        let actions = vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "main".to_string(),
-            args: vec![],
-            gas: Gas::from_teragas(300),
-            deposit: Balance::ZERO,
-        }))];
+        let actions = vec![Action::function_call("main", vec![], Gas::from_teragas(300))];
         let tx = self.tx_from_actions(actions, &signer, signer.get_account_id());
         self.execute_tx(tx).unwrap()
     }
@@ -876,17 +887,17 @@ impl TestEnv {
             return;
         }
 
-        assert_matches::assert_matches!(
-            self.spice_chunk_executors[id].handle_processed_block(ProcessedBlock { block_hash }),
-            TryApplyChunksOutcome::Scheduled
-        );
+        self.spice_chunk_executors[id].handle_processed_block(ProcessedBlock { block_hash });
         // This allows us in tests to pretend that all nodes get all endorsements as soon as they
         // are available (as long as least one chunk producer for shard is validator). Even though
         // in a real system endorsements to some nodes may arrive only with later blocks.
         while let Some(endorsement) = self.spice_chunk_executors[id].pop_endorsement() {
-            let endorsements = std::iter::repeat_n(endorsement, self.spice_chunk_executors.len());
-            for (executor, endorsement) in self.spice_chunk_executors.iter_mut().zip(endorsements) {
-                executor.record_endorsement(endorsement);
+            let inner = endorsement.0;
+            for executor in &mut self.spice_chunk_executors {
+                executor.record_endorsement(SpiceChunkEndorsementMessage(
+                    inner.clone(),
+                    RecvMessagePermit::none(),
+                ));
             }
         }
         while let Some(SpiceDistributorOutgoingReceipts { block_hash, receipt_proofs }) =
@@ -897,13 +908,35 @@ impl TestEnv {
                     if id == executor_id {
                         continue;
                     }
-                    executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
+                    let id = ReceiptProofId::new(
                         block_hash,
+                        receipt_proof.1.from_shard_id,
+                        receipt_proof.1.to_shard_id,
+                    );
+                    executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
+                        id,
                         receipt_proof: receipt_proof.clone(),
                     })
                 }
             }
         }
+    }
+}
+
+/// The state root of `shard_uid` at `block`:
+/// - without spice, the one the block's chunk applies onto, from the chunk header;
+/// - under spice, where a chunk header carries none, the one the block's execution left behind,
+///   so `block` must already be executed.
+pub(crate) fn state_root_at(client: &Client, block: &Block, shard_uid: ShardUId) -> StateRoot {
+    if block.header().is_spice() {
+        *client.chain.get_chunk_extra(block.hash(), &shard_uid).unwrap().state_root()
+    } else {
+        block
+            .chunks()
+            .iter()
+            .find(|chunk| chunk.shard_id() == shard_uid.shard_id())
+            .unwrap()
+            .prev_state_root()
     }
 }
 

@@ -1,5 +1,7 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::peer_manager_actor::HandlerResult;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::{assert_caught_up_shards_applied, assert_execution_kept_up};
 use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
 use crate::utils::transactions::get_anchor_hash;
 use itertools::Itertools as _;
@@ -27,8 +29,6 @@ use std::rc::Rc;
 /// assigned to were to have incorrect receipts, the balances in the fourth epoch would have
 /// been incorrect due to wrong receipts applied during the third epoch.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_catchup_random_single_part_sync() {
     test_catchup_random_single_part_sync_common(RandomSinglePartTest {
         skip_24: false,
@@ -37,12 +37,10 @@ fn ultra_slow_test_catchup_random_single_part_sync() {
     })
 }
 
-// Same test as `test_catchup_random_single_part_sync`, but skips the chunks on height 23 and 24
+// Same test as `ultra_slow_test_catchup_random_single_part_sync`, but skips the chunks on height 23 and 24
 // It causes all the receipts to be applied only on height 25, which is the next epoch.
 // It tests that the incoming receipts are property synced through epochs
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_catchup_random_single_part_sync_skip_24() {
     test_catchup_random_single_part_sync_common(RandomSinglePartTest {
         skip_24: true,
@@ -52,8 +50,6 @@ fn ultra_slow_test_catchup_random_single_part_sync_skip_24() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_catchup_random_single_part_sync_send_24() {
     test_catchup_random_single_part_sync_common(RandomSinglePartTest {
         skip_24: false,
@@ -64,8 +60,6 @@ fn ultra_slow_test_catchup_random_single_part_sync_send_24() {
 
 // Make sure that transactions are at least applied.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_catchup_random_single_part_sync_non_zero_amounts() {
     test_catchup_random_single_part_sync_common(RandomSinglePartTest {
         skip_24: false,
@@ -76,8 +70,6 @@ fn ultra_slow_test_catchup_random_single_part_sync_non_zero_amounts() {
 
 // Use another height to send txs.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_catchup_random_single_part_sync_height_9() {
     test_catchup_random_single_part_sync_common(RandomSinglePartTest {
         skip_24: false,
@@ -124,7 +116,7 @@ fn test_catchup_random_single_part_sync_common(
     let genesis = TestLoopBuilder::new_genesis_builder()
         .epoch_length(epoch_length)
         .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
-        .add_user_accounts_simple(&all_accounts, stake)
+        .add_user_accounts_simple(&all_accounts, stake.checked_add(Balance::from_near(1)).unwrap())
         .shard_layout(ShardLayout::multi_shard(num_shards, 3))
         .build();
 
@@ -139,9 +131,7 @@ fn test_catchup_random_single_part_sync_common(
         .build();
 
     for node_datas in &env.node_datas {
-        let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-        let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-        peer_actor.register_override_handler(Box::new(move |request| -> HandlerResult {
+        node_datas.register_override_handler(&mut env.test_loop.data, move |request| {
             if let NetworkRequests::PartialEncodedChunkMessage { partial_encoded_chunk, .. } =
                 &request
             {
@@ -154,7 +144,7 @@ fn test_catchup_random_single_part_sync_common(
                 }
             }
             HandlerResult::Unhandled(request)
-        }));
+        });
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -168,11 +158,7 @@ fn test_catchup_random_single_part_sync_common(
         Duration::seconds(send_tx_height as i64),
     );
 
-    let clients = env
-        .node_datas
-        .iter()
-        .map(|test_data| &env.test_loop.data.get(&test_data.client_sender.actor_handle()).client)
-        .collect_vec();
+    let clients = (0..env.node_datas.len()).map(|idx| env.node(idx).client()).collect_vec();
 
     let mut tx_count = 0;
     let anchor_hash = get_anchor_hash(&clients);
@@ -195,7 +181,7 @@ fn test_catchup_random_single_part_sync_common(
             );
             for node in &env.node_datas {
                 node.rpc_handler_sender.send(ProcessTxRequest {
-                    transaction: tx.clone(),
+                    transaction: tx.clone().into(),
                     is_forwarded: false,
                     check_only: false,
                 });
@@ -214,9 +200,7 @@ fn test_catchup_random_single_part_sync_common(
     let view_client_handlers =
         env.node_datas.iter().map(|data| data.view_client_sender.actor_handle()).collect_vec();
 
-    let client = &env.test_loop.data.get(client_actor_handle).client;
-    let head = client.chain.head().unwrap();
-    let start_height = head.height;
+    let start_height = env.node(0).head().height;
     let target_height = epoch_length * 6 + 2;
     runner.run_until(
         &mut env,
@@ -274,6 +258,9 @@ fn test_catchup_random_single_part_sync_common(
             }
         }
     }
+    assert_execution_kept_up(&env);
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Makes sure that consecutive blocks are produced by 12 validators split into three epochs.
@@ -282,8 +269,6 @@ fn test_catchup_random_single_part_sync_common(
 /// This test would fail if at any point validators got stuck with state sync, or block
 /// production stalled for any other reason.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_catchup_sanity_blocks_produced() {
     let validators: Vec<Vec<AccountId>> = [
         vec!["test1.1", "test1.2", "test1.3", "test1.4"],
@@ -306,7 +291,7 @@ fn slow_test_catchup_sanity_blocks_produced() {
     let genesis = TestLoopBuilder::new_genesis_builder()
         .epoch_length(epoch_length)
         .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
-        .add_user_accounts_simple(&accounts, stake)
+        .add_user_accounts_simple(&accounts, stake.checked_add(Balance::from_near(1)).unwrap())
         .shard_layout(ShardLayout::multi_shard(num_shards, 3))
         .build();
 
@@ -339,9 +324,7 @@ fn slow_test_catchup_sanity_blocks_produced() {
             }
         };
 
-        let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-        let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-        peer_actor.register_override_handler(Box::new(move |request| -> HandlerResult {
+        node_datas.register_override_handler(&mut env.test_loop.data, move |request| {
             if let NetworkRequests::Block { block } = &request {
                 check_height(*block.hash(), block.header().height());
 
@@ -357,7 +340,7 @@ fn slow_test_catchup_sanity_blocks_produced() {
                 }
             }
             HandlerResult::Unhandled(request)
-        }));
+        });
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -370,11 +353,12 @@ fn slow_test_catchup_sanity_blocks_produced() {
         },
         Duration::seconds(120),
     );
+    assert_execution_kept_up(&env);
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_all_chunks_accepted() {
     init_test_logger();
 
@@ -401,23 +385,16 @@ fn slow_test_all_chunks_accepted() {
     let genesis = TestLoopBuilder::new_genesis_builder()
         .epoch_length(epoch_length)
         .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
-        .add_user_accounts_simple(&accounts, stake)
+        .add_user_accounts_simple(&accounts, stake.checked_add(Balance::from_near(1)).unwrap())
         .shard_layout(ShardLayout::multi_shard(num_shards, 3))
         .build();
 
-    let epoch_config_store = TestEpochConfigBuilder::build_store_from_genesis(&genesis);
-    let mut env = TestLoopBuilder::new()
-        .genesis(genesis)
-        .clients(accounts)
-        .epoch_config_store(epoch_config_store)
-        .build();
+    let mut env = TestLoopBuilder::new().genesis(genesis).clients(accounts).build();
 
     let seen_chunk_same_sender = Rc::new(RefCell::new(HashSet::<(AccountId, u64, ShardId)>::new()));
     for node_datas in &env.node_datas {
         let seen_chunk_same_sender = seen_chunk_same_sender.clone();
-        let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-        let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-        peer_actor.register_override_handler(Box::new(move |msg| -> HandlerResult {
+        node_datas.register_override_handler(&mut env.test_loop.data, move |msg| {
             match msg {
                 NetworkRequests::PartialEncodedChunkMessage {
                     ref account_id,
@@ -451,7 +428,7 @@ fn slow_test_all_chunks_accepted() {
                 _ => (),
             }
             HandlerResult::Unhandled(msg)
-        }));
+        });
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -464,4 +441,7 @@ fn slow_test_all_chunks_accepted() {
         },
         Duration::seconds(last_height as i64),
     );
+    assert_execution_kept_up(&env);
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }

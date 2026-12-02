@@ -53,17 +53,6 @@ pub struct StoreConfig {
     /// Enable fetching account and access key data ahead of time to avoid IO latency.
     pub enable_receipt_prefetching: bool,
 
-    /// TODO: use `PrefetchConfig` for SWEAT prefetching.
-    /// Configured accounts will be prefetched as SWEAT token account, if predecessor is listed as receiver.
-    /// This config option is temporary and will be removed once flat storage is implemented.
-    pub sweat_prefetch_receivers: Vec<String>,
-    /// List of allowed predecessor accounts for SWEAT prefetching.
-    /// This config option is temporary and will be removed once flat storage is implemented.
-    pub sweat_prefetch_senders: Vec<String>,
-
-    pub claim_sweat_prefetch_config: Vec<PrefetchConfig>,
-    pub kaiching_prefetch_config: Vec<PrefetchConfig>,
-
     /// List of shard UIDs for which we should load the tries in memory.
     /// TODO(#9511): This does not automatically survive resharding. We may need to figure out a
     /// strategy for that.
@@ -97,8 +86,6 @@ pub struct StoreConfig {
     #[serde(skip_serializing_if = "MigrationSnapshot::is_default")]
     pub migration_snapshot: MigrationSnapshot,
 
-    pub state_snapshot_config: StateSnapshotConfig,
-
     #[serde(skip_serializing_if = "RocksDbConfig::is_default")]
     pub rocksdb: RocksDbConfig,
 }
@@ -108,31 +95,6 @@ impl StoreConfig {
     pub fn state_snapshot_store_config() -> Self {
         Self::default()
     }
-
-    pub fn enable_state_snapshot(&mut self) {
-        self.state_snapshot_config.state_snapshot_type = StateSnapshotType::Enabled;
-    }
-
-    pub fn disable_state_snapshot(&mut self) {
-        self.state_snapshot_config.state_snapshot_type = StateSnapshotType::Disabled;
-    }
-}
-
-/// Config used to control state snapshot creation. This is used for state sync and resharding.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct StateSnapshotConfig {
-    pub state_snapshot_type: StateSnapshotType,
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub enum StateSnapshotType {
-    /// This is the "enabled" option where we create a snapshot at the beginning of every epoch.
-    #[default]
-    #[serde(alias = "EveryEpoch")] // TODO: Remove after 2.8 release
-    Enabled,
-    #[serde(alias = "ForReshardingOnly")] // TODO: Remove after 2.8 release
-    Disabled,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -143,7 +105,7 @@ pub enum MigrationSnapshot {
 }
 
 /// Mode in which to open the storage.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Mode {
     /// Open an existing database in read-only mode.  Fail if it doesn’t exist.
     ReadOnly,
@@ -235,25 +197,6 @@ impl Default for StoreConfig {
             view_trie_cache: TrieCacheConfig::default(),
 
             enable_receipt_prefetching: true,
-            // cspell:ignore vfinal
-            sweat_prefetch_receivers: vec![
-                "token.sweat".to_owned(),
-                "vfinal.token.sweat.testnet".to_owned(),
-            ],
-            sweat_prefetch_senders: vec![
-                "oracle.sweat".to_owned(),
-                "sweat_the_oracle.testnet".to_owned(),
-            ],
-            claim_sweat_prefetch_config: vec![PrefetchConfig {
-                receiver: "claim.sweat".to_owned(),
-                sender: "token.sweat".to_owned(),
-                method_name: "record_batch_for_hold".to_owned(),
-            }],
-            kaiching_prefetch_config: vec![PrefetchConfig {
-                receiver: "earn.kaiching".to_owned(),
-                sender: "wallet.kaiching".to_owned(),
-                method_name: "ft_on_transfer".to_owned(),
-            }],
 
             // TODO(#9511): Consider adding here shard id 3 or all shards after
             // this feature will be tested. Until that, use at your own risk.
@@ -264,8 +207,6 @@ impl Default for StoreConfig {
             load_memtries_for_tracked_shards: false,
 
             migration_snapshot: Default::default(),
-
-            state_snapshot_config: Default::default(),
 
             rocksdb: Default::default(),
         }
@@ -412,6 +353,46 @@ pub struct RocksDbConfig {
     #[serde(default)]
     pub parallelism: Option<i32>,
 
+    /// Use direct I/O (`O_DIRECT`) for SST writes during flush and compaction.
+    ///
+    /// Keeps compaction traffic out of the page cache. If unset, defaults to
+    /// `true` for the cold store (large, append-only, typically on slow disks)
+    /// and `false` for the hot store, where freshly written data is read back
+    /// soon and benefits from the page cache. Requires a filesystem that
+    /// supports `O_DIRECT` (ext4, xfs); on tmpfs and some others the first
+    /// flush fails, in which case set this to `false` explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_direct_io_for_flush_and_compaction: Option<bool>,
+
+    /// Size of the reads RocksDB issues when prefetching compaction input.
+    ///
+    /// This is a DB-level RocksDB option. With direct I/O it is the size of
+    /// each prefetch read and so decides how many requests a compaction keeps
+    /// in flight, which matters on high-latency disks. If unset, defaults to
+    /// 32 MiB for the cold store and RocksDB's default (2 MiB) for the hot
+    /// store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_readahead_size: Option<bytesize::ByteSize>,
+
+    /// Estimated pending compaction bytes above which RocksDB slows down
+    /// writes to a column family (`delayed_write_rate`). 0 disables the limit.
+    ///
+    /// If unset, defaults to 512 GiB for the cold store and RocksDB's default
+    /// (64 GiB) for the hot store. The cold store is append-only with a single
+    /// writer (the cold store loop), and the RocksDB defaults are easily
+    /// exceeded when the engine reshapes its multi-TB LSM, which stalls the
+    /// loop for no benefit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_pending_compaction_bytes_limit: Option<bytesize::ByteSize>,
+
+    /// Estimated pending compaction bytes above which RocksDB stops writes to
+    /// a column family until compaction catches up. 0 disables the limit.
+    ///
+    /// If unset, defaults to 2 TiB for the cold store and RocksDB's default
+    /// (256 GiB) for the hot store. See `soft_pending_compaction_bytes_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_pending_compaction_bytes_limit: Option<bytesize::ByteSize>,
+
     /// Column-family tuning overrides for write-heavy columns.
     ///
     /// Applies to: PartialChunks, State, TrieChanges.
@@ -441,6 +422,10 @@ impl Default for RocksDbConfig {
             max_bytes_for_level_base: default_rocksdb_max_bytes_for_level_base(),
             max_total_wal_size: default_rocksdb_max_total_wal_size(),
             parallelism: None,
+            use_direct_io_for_flush_and_compaction: None,
+            compaction_readahead_size: None,
+            soft_pending_compaction_bytes_limit: None,
+            hard_pending_compaction_bytes_limit: None,
             cf_high_load_overrides: None,
             cf_medium_load_overrides: None,
             cf_low_load_overrides: None,
@@ -531,7 +516,6 @@ define_cf_config_fields! {
         max_subcompactions: u32,
         target_file_size_base: bytesize::ByteSize,
         max_write_buffer_number: i32,
-        compaction_readahead_size: bytesize::ByteSize,
     }
 }
 
@@ -562,7 +546,6 @@ impl RocksDbCfConfig {
             max_subcompactions: 2,
             target_file_size_base: bytesize::ByteSize::mib(128),
             max_write_buffer_number: 8,
-            compaction_readahead_size: bytesize::ByteSize::mib(6),
         }
     }
 
@@ -575,7 +558,6 @@ impl RocksDbCfConfig {
             max_subcompactions: 1,
             target_file_size_base: bytesize::ByteSize::mib(128),
             max_write_buffer_number: 6,
-            compaction_readahead_size: bytesize::ByteSize::mib(4),
         }
     }
 
@@ -588,21 +570,8 @@ impl RocksDbCfConfig {
             max_subcompactions: 1,
             target_file_size_base: bytesize::ByteSize::mib(96),
             max_write_buffer_number: 4,
-            compaction_readahead_size: bytesize::ByteSize::mib(2),
         }
     }
-}
-
-/// Parameters for prefetching certain contract calls.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct PrefetchConfig {
-    /// Receipt receiver, or contract account id.
-    pub receiver: String,
-    /// Receipt sender.
-    pub sender: String,
-    /// Contract method name.
-    pub method_name: String,
 }
 
 #[cfg(test)]
@@ -638,14 +607,14 @@ mod tests {
 
     #[test]
     fn cf_medium_override_fields() {
-        let json = r#"{ "cf_medium_load_overrides": { "max_write_buffer_number": 12, "compaction_readahead_size": 8388608 } }"#;
+        let json = r#"{ "cf_medium_load_overrides": { "max_write_buffer_number": 12, "max_subcompactions": 3 } }"#;
         let cfg: RocksDbConfig = serde_json::from_str(json).unwrap();
 
         // Medium: apply overrides over preset
         let medium_base = RocksDbCfConfig::medium_load_defaults();
         let medium = RocksDbCfConfig::resolve_for_column(crate::DBCol::FlatState, &cfg);
         assert_eq!(medium.max_write_buffer_number, 12);
-        assert_eq!(medium.compaction_readahead_size.as_u64(), 8388608);
+        assert_eq!(medium.max_subcompactions, 3);
         // Another medium default remains intact
         assert_eq!(
             medium.target_file_size_base.as_u64(),

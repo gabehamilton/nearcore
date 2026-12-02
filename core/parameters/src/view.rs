@@ -1,4 +1,4 @@
-use crate::config::{CongestionControlConfig, WitnessConfig};
+use crate::config::{CongestionControlConfig, ExternalCallsConfig, WitnessConfig};
 use crate::{ActionCosts, ExtCosts, Fee, ParameterCost, SignatureKind};
 use near_account_id::AccountId;
 use near_primitives_core::types::Balance;
@@ -23,6 +23,17 @@ pub struct RuntimeConfigView {
     pub congestion_control_config: CongestionControlConfigView,
     /// Configuration specific to ChunkStateWitness.
     pub witness_config: WitnessConfigView,
+    /// Limits on external contract calls, per call and per chunk.
+    #[serde(default)]
+    pub external_calls_config: ExternalCallsConfigView,
+    /// Minimum price at which the gas attached to a receipt is purchased. The price at which it is
+    /// burned might be lower, in which case the difference is refunded after execution.
+    #[serde(default)]
+    pub min_gas_purchase_price: Balance,
+    /// How much creating an account should cost in NEAR. Taken into account when burning gas for
+    /// account creation.
+    #[serde(default)]
+    pub account_creation_charge: Balance,
 }
 
 /// Describes different fees for the runtime
@@ -210,6 +221,9 @@ impl From<crate::RuntimeConfig> for RuntimeConfigView {
                 config.congestion_control_config,
             ),
             witness_config: WitnessConfigView::from(config.witness_config),
+            external_calls_config: ExternalCallsConfigView::from(config.external_calls_config),
+            min_gas_purchase_price: config.min_gas_purchase_price,
+            account_creation_charge: config.account_creation_charge,
         }
     }
 }
@@ -231,35 +245,17 @@ pub struct VMConfigView {
 
     /// See [VMConfig::vm_kind](crate::vm::Config::vm_kind).
     pub vm_kind: crate::vm::VMKind,
-    /// See [VMConfig::discard_custom_sections](crate::vm::Config::discard_custom_sections).
-    pub discard_custom_sections: bool,
-    /// See [VMConfig::global_contract_host_fns](crate::vm::Config::global_contract_host_fns).
-    pub global_contract_host_fns: bool,
-    /// See [VMConfig::reftypes_bulk_memory](crate::vm::Config::reftypes_bulk_memory).
-    pub reftypes_bulk_memory: bool,
-    /// See [VMConfig::gas_key_host_fns](crate::vm::Config::gas_key_host_fns).
-    pub gas_key_host_fns: bool,
-    /// See [VMConfig::one_yocto_on_promise](crate::vm::Config::one_yocto_on_promise).
-    pub one_yocto_on_promise: bool,
-    /// See [VMConfig::p256_verify_host_fn](crate::vm::Config::p256_verify_host_fn).
-    pub p256_verify_host_fn: bool,
-    /// See [VMConfig::yield_with_id_host_fns](crate::vm::Config::yield_with_id_host_fns).
-    pub yield_with_id_host_fns: bool,
-    /// See [VMConfig::chain_id_host_fn](crate::vm::Config::chain_id_host_fn).
-    pub chain_id_host_fn: bool,
+    /// See [VMConfig::ml_dsa_verify_host_fn](crate::vm::Config::ml_dsa_verify_host_fn).
+    pub ml_dsa_verify_host_fn: bool,
+    /// See [VMConfig::sha3_host_fns](crate::vm::Config::sha3_host_fns).
+    pub sha3_host_fns: bool,
     /// See [VMConfig::bls12381_not_in_group_fix](crate::vm::Config::bls12381_not_in_group_fix).
     pub bls12381_not_in_group_fix: bool,
 
-    /// See [VMConfig::storage_get_mode](crate::vm::Config::storage_get_mode).
-    pub storage_get_mode: crate::vm::StorageGetMode,
     /// See [VMConfig::fix_contract_loading_cost](crate::vm::Config::fix_contract_loading_cost).
     pub fix_contract_loading_cost: bool,
-    /// Deprecated
-    pub implicit_account_creation: bool,
-    /// See [VMConfig::eth_implicit_accounts](crate::vm::Config::eth_implicit_accounts).
-    pub eth_implicit_accounts: bool,
-    /// See [VMConfig::eth_implicit_global_contract](crate::vm::Config::eth_implicit_global_contract).
-    pub eth_implicit_global_contract: bool,
+    /// See [VMConfig::universal_accounts](crate::vm::Config::universal_accounts).
+    pub universal_accounts: bool,
 
     /// Describes limits for VM and Runtime.
     ///
@@ -276,49 +272,13 @@ impl From<crate::vm::Config> for VMConfigView {
             regular_op_cost: config.regular_op_cost,
             linear_op_base_cost: config.linear_op_base_cost,
             linear_op_unit_cost: config.linear_op_unit_cost,
-            discard_custom_sections: config.discard_custom_sections,
             limit_config: config.limit_config,
-            storage_get_mode: config.storage_get_mode,
             fix_contract_loading_cost: config.fix_contract_loading_cost,
-            implicit_account_creation: true,
             vm_kind: config.vm_kind,
-            eth_implicit_accounts: config.eth_implicit_accounts,
-            eth_implicit_global_contract: config.eth_implicit_global_contract,
-            global_contract_host_fns: config.global_contract_host_fns,
-            reftypes_bulk_memory: config.reftypes_bulk_memory,
-            gas_key_host_fns: config.gas_key_host_fns,
-            one_yocto_on_promise: config.one_yocto_on_promise,
-            p256_verify_host_fn: config.p256_verify_host_fn,
-            yield_with_id_host_fns: config.yield_with_id_host_fns,
-            chain_id_host_fn: config.chain_id_host_fn,
+            universal_accounts: config.universal_accounts,
+            ml_dsa_verify_host_fn: config.ml_dsa_verify_host_fn,
+            sha3_host_fns: config.sha3_host_fns,
             bls12381_not_in_group_fix: config.bls12381_not_in_group_fix,
-        }
-    }
-}
-
-impl From<VMConfigView> for crate::vm::Config {
-    fn from(view: VMConfigView) -> Self {
-        Self {
-            ext_costs: crate::ExtCostsConfig::from(view.ext_costs),
-            grow_mem_cost: view.grow_mem_cost,
-            regular_op_cost: view.regular_op_cost,
-            linear_op_base_cost: view.linear_op_base_cost,
-            linear_op_unit_cost: view.linear_op_unit_cost,
-            discard_custom_sections: view.discard_custom_sections,
-            limit_config: view.limit_config,
-            storage_get_mode: view.storage_get_mode,
-            fix_contract_loading_cost: view.fix_contract_loading_cost,
-            vm_kind: view.vm_kind,
-            eth_implicit_accounts: view.eth_implicit_accounts,
-            eth_implicit_global_contract: view.eth_implicit_global_contract,
-            global_contract_host_fns: view.global_contract_host_fns,
-            reftypes_bulk_memory: view.reftypes_bulk_memory,
-            gas_key_host_fns: view.gas_key_host_fns,
-            one_yocto_on_promise: view.one_yocto_on_promise,
-            p256_verify_host_fn: view.p256_verify_host_fn,
-            yield_with_id_host_fns: view.yield_with_id_host_fns,
-            chain_id_host_fn: view.chain_id_host_fn,
-            bls12381_not_in_group_fix: view.bls12381_not_in_group_fix,
         }
     }
 }
@@ -382,6 +342,21 @@ pub struct ExtCostsConfigView {
     /// Cost of getting sha256 per byte
     pub keccak512_byte: Gas,
 
+    /// Cost of getting sha3-256 base
+    pub sha3_256_base: Gas,
+    /// Cost of getting sha3-256 per byte
+    pub sha3_256_byte: Gas,
+
+    /// Cost of getting sha3-384 base
+    pub sha3_384_base: Gas,
+    /// Cost of getting sha3-384 per byte
+    pub sha3_384_byte: Gas,
+
+    /// Cost of getting sha3-512 base
+    pub sha3_512_base: Gas,
+    /// Cost of getting sha3-512 per byte
+    pub sha3_512_byte: Gas,
+
     /// Cost of getting ripemd160 base
     pub ripemd160_base: Gas,
     /// Cost of getting ripemd160 per message block
@@ -399,6 +374,10 @@ pub struct ExtCostsConfigView {
     pub p256_verify_base: Gas,
     /// Cost of P-256 ECDSA signature verification per byte
     pub p256_verify_byte: Gas,
+    /// Cost of ML-DSA-65 signature verification base
+    pub ml_dsa_verify_base: Gas,
+    /// Cost of ML-DSA-65 signature verification per byte
+    pub ml_dsa_verify_byte: Gas,
 
     /// Cost for calling logging.
     pub log_base: Gas,
@@ -483,10 +462,6 @@ pub struct ExtCostsConfigView {
     /// Cost of calling `validator_total_stake`.
     pub validator_total_stake_base: Gas,
 
-    // Removed parameters, only here for keeping the output backward-compatible.
-    pub contract_compile_base: Gas,
-    pub contract_compile_bytes: Gas,
-
     // #############
     // # Alt BN128 #
     // #############
@@ -531,6 +506,14 @@ pub struct ExtCostsConfigView {
     pub bls12381_p1_decompress_element: Gas,
     pub bls12381_p2_decompress_base: Gas,
     pub bls12381_p2_decompress_element: Gas,
+
+    // ######################
+    // # Universal accounts #
+    // ######################
+    /// Base cost of deriving a `0u` account id from a raw state init.
+    pub universal_state_init_to_account_id_base: Gas,
+    /// Per byte of the raw state init.
+    pub universal_state_init_to_account_id_byte: Gas,
 }
 
 impl From<crate::ExtCostsConfig> for ExtCostsConfigView {
@@ -557,6 +540,12 @@ impl From<crate::ExtCostsConfig> for ExtCostsConfigView {
             keccak256_byte: config.gas_cost(ExtCosts::keccak256_byte),
             keccak512_base: config.gas_cost(ExtCosts::keccak512_base),
             keccak512_byte: config.gas_cost(ExtCosts::keccak512_byte),
+            sha3_256_base: config.gas_cost(ExtCosts::sha3_256_base),
+            sha3_256_byte: config.gas_cost(ExtCosts::sha3_256_byte),
+            sha3_384_base: config.gas_cost(ExtCosts::sha3_384_base),
+            sha3_384_byte: config.gas_cost(ExtCosts::sha3_384_byte),
+            sha3_512_base: config.gas_cost(ExtCosts::sha3_512_base),
+            sha3_512_byte: config.gas_cost(ExtCosts::sha3_512_byte),
             ripemd160_base: config.gas_cost(ExtCosts::ripemd160_base),
             ripemd160_block: config.gas_cost(ExtCosts::ripemd160_block),
             ed25519_verify_base: config.gas_cost(ExtCosts::ed25519_verify_base),
@@ -564,6 +553,12 @@ impl From<crate::ExtCostsConfig> for ExtCostsConfigView {
             ecrecover_base: config.gas_cost(ExtCosts::ecrecover_base),
             p256_verify_base: config.gas_cost(ExtCosts::p256_verify_base),
             p256_verify_byte: config.gas_cost(ExtCosts::p256_verify_byte),
+            ml_dsa_verify_base: config.gas_cost(ExtCosts::ml_dsa_verify_base),
+            ml_dsa_verify_byte: config.gas_cost(ExtCosts::ml_dsa_verify_byte),
+            universal_state_init_to_account_id_base: config
+                .gas_cost(ExtCosts::universal_state_init_to_account_id_base),
+            universal_state_init_to_account_id_byte: config
+                .gas_cost(ExtCosts::universal_state_init_to_account_id_byte),
             log_base: config.gas_cost(ExtCosts::log_base),
             log_byte: config.gas_cost(ExtCosts::log_byte),
             storage_write_base: config.gas_cost(ExtCosts::storage_write_base),
@@ -633,9 +628,6 @@ impl From<crate::ExtCostsConfig> for ExtCostsConfigView {
             bls12381_p2_decompress_base: config.gas_cost(ExtCosts::bls12381_p2_decompress_base),
             bls12381_p2_decompress_element: config
                 .gas_cost(ExtCosts::bls12381_p2_decompress_element),
-            // removed parameters
-            contract_compile_base: Gas::ZERO,
-            contract_compile_bytes: Gas::ZERO,
         }
     }
 }
@@ -664,6 +656,12 @@ impl From<ExtCostsConfigView> for crate::ExtCostsConfig {
                 ExtCosts::keccak256_byte => view.keccak256_byte,
                 ExtCosts::keccak512_base => view.keccak512_base,
                 ExtCosts::keccak512_byte => view.keccak512_byte,
+                ExtCosts::sha3_256_base => view.sha3_256_base,
+                ExtCosts::sha3_256_byte => view.sha3_256_byte,
+                ExtCosts::sha3_384_base => view.sha3_384_base,
+                ExtCosts::sha3_384_byte => view.sha3_384_byte,
+                ExtCosts::sha3_512_base => view.sha3_512_base,
+                ExtCosts::sha3_512_byte => view.sha3_512_byte,
                 ExtCosts::ripemd160_base => view.ripemd160_base,
                 ExtCosts::ripemd160_block => view.ripemd160_block,
                 ExtCosts::ed25519_verify_base => view.ed25519_verify_base,
@@ -671,6 +669,14 @@ impl From<ExtCostsConfigView> for crate::ExtCostsConfig {
                 ExtCosts::ecrecover_base => view.ecrecover_base,
                 ExtCosts::p256_verify_base => view.p256_verify_base,
                 ExtCosts::p256_verify_byte => view.p256_verify_byte,
+                ExtCosts::ml_dsa_verify_base => view.ml_dsa_verify_base,
+                ExtCosts::ml_dsa_verify_byte => view.ml_dsa_verify_byte,
+                ExtCosts::universal_state_init_to_account_id_base => {
+                    view.universal_state_init_to_account_id_base
+                }
+                ExtCosts::universal_state_init_to_account_id_byte => {
+                    view.universal_state_init_to_account_id_byte
+                }
                 ExtCosts::log_base => view.log_base,
                 ExtCosts::log_byte => view.log_byte,
                 ExtCosts::storage_write_base => view.storage_write_base,
@@ -764,6 +770,55 @@ impl From<WitnessConfig> for WitnessConfigView {
     }
 }
 
+/// Limits on external contract calls, per call and per chunk.
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ExternalCallsConfigView {
+    /// Max size of an external contract call, in bytes.
+    pub max_call_size: u64,
+    /// Max storage proof an external call's run may record, in bytes.
+    pub max_call_recorded_size: usize,
+    /// The share of the chunk's compute limit that its external calls may use.
+    #[cfg_attr(feature = "schemars", schemars(with = "Rational32SchemarsProvider"))]
+    pub chunk_compute_share: Rational32,
+    /// The share of `main_storage_proof_size_soft_limit` that a chunk's external calls may
+    /// record.
+    #[cfg_attr(feature = "schemars", schemars(with = "Rational32SchemarsProvider"))]
+    pub chunk_storage_proof_share: Rational32,
+    /// The share of `combined_transactions_size_limit` that a chunk's external calls may take.
+    #[cfg_attr(feature = "schemars", schemars(with = "Rational32SchemarsProvider"))]
+    pub chunk_transactions_size_share: Rational32,
+    /// Max number of external calls in a chunk.
+    pub max_calls_per_chunk: u64,
+}
+
+/// No external calls: what a node reports before it knows of them.
+impl Default for ExternalCallsConfigView {
+    fn default() -> Self {
+        Self {
+            max_call_size: 0,
+            max_call_recorded_size: 0,
+            chunk_compute_share: Rational32::from_integer(0),
+            chunk_storage_proof_share: Rational32::from_integer(0),
+            chunk_transactions_size_share: Rational32::from_integer(0),
+            max_calls_per_chunk: 0,
+        }
+    }
+}
+
+impl From<ExternalCallsConfig> for ExternalCallsConfigView {
+    fn from(config: ExternalCallsConfig) -> Self {
+        Self {
+            max_call_size: config.max_call_size,
+            max_call_recorded_size: config.max_call_recorded_size,
+            chunk_compute_share: config.chunk_compute_share,
+            chunk_storage_proof_share: config.chunk_storage_proof_share,
+            chunk_transactions_size_share: config.chunk_transactions_size_share,
+            max_calls_per_chunk: config.max_calls_per_chunk,
+        }
+    }
+}
+
 /// The configuration for congestion control. More info about congestion [here](https://near.github.io/nearcore/architecture/how/receipt-congestion.html?highlight=congestion#receipt-congestion)
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -820,15 +875,11 @@ pub struct CongestionControlConfigView {
     /// accepting new transactions with the receiver set to the congested shard.
     pub reject_tx_congestion_threshold: f64,
 
-    /// The standard size limit for outgoing receipts aimed at a single shard.
-    /// This limit is pretty small to keep the size of source_receipt_proofs under control.
-    /// It limits the total sum of outgoing receipts, not individual receipts.
-    pub outgoing_receipts_usual_size_limit: u64,
-
-    /// Large size limit for outgoing receipts to a shard, used when it's safe
-    /// to send a lot of receipts without making the state witness too large.
-    /// It limits the total sum of outgoing receipts, not individual receipts.
-    pub outgoing_receipts_big_size_limit: u64,
+    /// The smallest size a receipt counts for bandwidth and congestion.
+    ///
+    /// See [`CongestionControlConfig`] for more details.
+    #[serde(default)]
+    pub min_receipt_congestion_size: u64,
 }
 
 impl From<CongestionControlConfig> for CongestionControlConfigView {
@@ -844,8 +895,7 @@ impl From<CongestionControlConfig> for CongestionControlConfigView {
             max_tx_gas: other.max_tx_gas,
             min_tx_gas: other.min_tx_gas,
             reject_tx_congestion_threshold: other.reject_tx_congestion_threshold,
-            outgoing_receipts_usual_size_limit: other.outgoing_receipts_usual_size_limit,
-            outgoing_receipts_big_size_limit: other.outgoing_receipts_big_size_limit,
+            min_receipt_congestion_size: other.min_receipt_congestion_size,
         }
     }
 }
@@ -863,8 +913,7 @@ impl From<CongestionControlConfigView> for CongestionControlConfig {
             max_tx_gas: other.max_tx_gas,
             min_tx_gas: other.min_tx_gas,
             reject_tx_congestion_threshold: other.reject_tx_congestion_threshold,
-            outgoing_receipts_usual_size_limit: other.outgoing_receipts_usual_size_limit,
-            outgoing_receipts_big_size_limit: other.outgoing_receipts_big_size_limit,
+            min_receipt_congestion_size: other.min_receipt_congestion_size,
         }
     }
 }
@@ -911,7 +960,7 @@ mod tests {
         use crate::view::RuntimeConfigView;
         use near_primitives_core::version::PROTOCOL_VERSION;
 
-        let config_store = RuntimeConfigStore::new(None);
+        let config_store = RuntimeConfigStore::new();
         let config = config_store.get_config(PROTOCOL_VERSION);
         let view = RuntimeConfigView::from(RuntimeConfig::clone(config));
         insta::assert_json_snapshot!(&view, { ".wasm_config.vm_kind" => "<REDACTED>"});

@@ -1,7 +1,7 @@
 use crate::bandwidth_scheduler::BlockBandwidthRequests;
 use crate::block::BlockValidityError::{
-    InvalidChunkHeaderRoot, InvalidChunkMask, InvalidReceiptRoot, InvalidStateRoot,
-    InvalidTransactionRoot,
+    InvalidChunkHeaderRoot, InvalidChunkHeight, InvalidChunkMask, InvalidReceiptRoot,
+    InvalidStateRoot, InvalidTransactionRoot,
 };
 use crate::block_body::SpiceCoreStatements;
 use crate::block_body::{BlockBody, BlockBodyV1, ChunkEndorsementSignatures};
@@ -16,6 +16,8 @@ use crate::optimistic_block::OptimisticBlock;
 use crate::sharding::{ChunkHashHeight, ShardChunkHeader, ShardChunkHeaderV1};
 #[cfg(feature = "clock")]
 use crate::types::AccountId;
+#[cfg(feature = "clock")]
+use crate::types::compute_chunk_execution_root;
 use crate::types::{
     Balance, BlockExecutionResults, BlockHeight, EpochId, Gas, SpiceChunkEndorsementStats,
 };
@@ -42,6 +44,12 @@ pub enum BlockValidityError {
     InvalidChunkHeaderRoot,
     InvalidTransactionRoot,
     InvalidChunkMask,
+    /// A chunk header was created at a height above the height of the block
+    /// that includes it.
+    InvalidChunkHeight {
+        height_created: BlockHeight,
+        block_height: BlockHeight,
+    },
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
@@ -227,7 +235,8 @@ impl Block {
             | BlockHeader::BlockHeaderV4(_)
             | BlockHeader::BlockHeaderV5(_)
             | BlockHeader::BlockHeaderV6(_)
-            | BlockHeader::BlockHeaderV7(_) => {
+            | BlockHeader::BlockHeaderV7(_)
+            | BlockHeader::BlockHeaderV8(_) => {
                 debug_assert_eq!(prev.block_ordinal() + 1, block_ordinal)
             }
         };
@@ -237,16 +246,24 @@ impl Block {
             chunk_mask.len(),
             "Chunk endorsements size is different from number of shards."
         );
-        // Generate from the chunk endorsement signatures a bitmap with the same number of shards and validator assignments per shard,
-        // where `Option<Signature>` is mapped to `true` and `None` is mapped to `false`.
-        let chunk_endorsements_bitmap = Some(ChunkEndorsementsBitmap::from_endorsements(
-            chunk_endorsements
-                .iter()
-                .map(|endorsements_for_shard| {
-                    endorsements_for_shard.iter().map(|e| e.is_some()).collect_vec()
-                })
-                .collect_vec(),
-        ));
+        let chunk_endorsements_bitmap = if spice_info.is_some() {
+            // With spice chunk endorsements are not included in blocks, so the header contains
+            // an empty bitmap for each shard.
+            // TODO(spice): Remove the chunk_endorsements field from the header after spice is
+            // released.
+            Some(ChunkEndorsementsBitmap::new(chunk_mask.len()))
+        } else {
+            // Generate from the chunk endorsement signatures a bitmap with the same number of shards and validator assignments per shard,
+            // where `Option<Signature>` is mapped to `true` and `None` is mapped to `false`.
+            Some(ChunkEndorsementsBitmap::from_endorsements(
+                chunk_endorsements
+                    .iter()
+                    .map(|endorsements_for_shard| {
+                        endorsements_for_shard.iter().map(|e| e.is_some()).collect_vec()
+                    })
+                    .collect_vec(),
+            ))
+        };
 
         let chunks_wrapper = Chunks::from_chunk_headers(&chunks, height);
         let prev_state_root = if spice_info.is_some() {
@@ -270,6 +287,10 @@ impl Block {
         } else {
             BlockBody::new(chunks, vrf_value, vrf_proof, chunk_endorsements)
         };
+
+        let chunk_execution_root = body.is_spice_block().then(|| {
+            compute_chunk_execution_root(body.spice_core_statements().iter_execution_results())
+        });
 
         let header = BlockHeader::new(
             current_protocol_version,
@@ -303,6 +324,7 @@ impl Block {
             shard_split,
             prev_last_certified_block_epoch_id,
             spice_chunk_endorsement_stats,
+            chunk_execution_root,
         );
 
         Self::new_block(header, body)
@@ -551,6 +573,18 @@ impl Block {
         }
     }
 
+    /// Whether the body carries any of the deprecated challenges.
+    #[inline]
+    pub fn challenges_present(&self) -> bool {
+        #[allow(deprecated)]
+        match self {
+            Block::BlockV1(block) => !block.challenges.is_empty(),
+            Block::BlockV2(block) => !block.challenges.is_empty(),
+            Block::BlockV3(block) => !block.body.challenges.is_empty(),
+            Block::BlockV4(block) => block.body.challenges_present(),
+        }
+    }
+
     #[inline]
     pub fn chunk_endorsements(&self) -> &[ChunkEndorsementSignatures] {
         match self {
@@ -639,6 +673,15 @@ impl Block {
             self.chunks().iter().map(|chunk| chunk.is_new_chunk()).collect();
         if self.header().chunk_mask() != &chunk_mask[..] {
             return Err(InvalidChunkMask);
+        }
+
+        // A chunk can only be included at or after the height it was created for.
+        let block_height = self.header().height();
+        for chunk in self.chunks().iter() {
+            let height_created = chunk.height_created();
+            if height_created > block_height {
+                return Err(InvalidChunkHeight { height_created, block_height });
+            }
         }
 
         Ok(())

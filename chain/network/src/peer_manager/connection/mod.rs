@@ -1,5 +1,6 @@
 use crate::concurrency::arc_mutex::ArcMutex;
 use crate::concurrency::atomic_cell::AtomicCell;
+use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::{PeerInfo, PeerMessage, SignedOwnedAccount, TieredMessageBody};
 use crate::peer::peer_actor;
 use crate::peer::peer_actor::PeerActor;
@@ -35,9 +36,10 @@ impl tcp::Tier {
             PeerMessage::HandshakeFailure(_, _) => true,
             PeerMessage::LastEdge(_) => true,
             PeerMessage::Disconnect(..) => true,
-            PeerMessage::VersionedStateResponse(_) => {
-                self == tcp::Tier::T2 || self == tcp::Tier::T3
-            }
+            PeerMessage::StateRequestHeader(..)
+            | PeerMessage::StateRequestPart(..)
+            | PeerMessage::StateRequestAck(_)
+            | PeerMessage::VersionedStateResponse(_) => self == tcp::Tier::T3,
             PeerMessage::OptimisticBlock(..) => true,
             PeerMessage::Routed(msg) => self.is_allowed_receive_routed(msg.body()),
             PeerMessage::SyncRoutingTable(..)
@@ -52,8 +54,6 @@ impl tcp::Tier {
             | PeerMessage::Transaction(..)
             | PeerMessage::Challenge(..)
             | PeerMessage::SyncSnapshotHosts(..)
-            | PeerMessage::StateRequestHeader(..)
-            | PeerMessage::StateRequestPart(..)
             | PeerMessage::EpochSyncRequest
             | PeerMessage::EpochSyncResponse(..) => self == tcp::Tier::T2,
         }
@@ -110,6 +110,10 @@ pub(crate) struct Connection {
 
     /// Who started connection. Inbound (other) or Outbound (us).
     pub peer_type: PeerType,
+    /// Whether this is an inbound Tier3 connection from a peer requesting state from us,
+    /// rather than from a host answering our own state requests. The pool accepts at most
+    /// `NetworkConfig::max_inbound_tier3_connections` such connections.
+    pub tier3_requester: bool,
     /// Time where the connection was established.
     pub established_time: time::Instant,
 
@@ -117,6 +121,8 @@ pub(crate) struct Connection {
     pub last_time_peer_requested: AtomicCell<Option<time::Instant>>,
     /// Last time we received a message from this peer.
     pub last_time_received_message: AtomicCell<time::Instant>,
+    /// Last time we sent a message to this peer.
+    pub last_time_sent_message: AtomicCell<time::Instant>,
     /// Connection stats
     pub stats: Arc<Stats>,
     /// prometheus gauge point guard.
@@ -141,9 +147,20 @@ impl Connection {
     // TODO(gprusak): embed Stream directly in Connection,
     // so that we can skip the actor queue when sending messages.
     pub fn send_message(&self, msg: Arc<PeerMessage>) {
+        self.send_message_with_permit(msg, None);
+    }
+
+    /// Like `send_message`, but forwards a pre-acquired reservation
+    /// against the outgoing-queue limiter. Used by callers that reserved
+    /// worst-case capacity before producing the message.
+    pub fn send_message_with_permit(
+        &self,
+        msg: Arc<PeerMessage>,
+        reserved_permit: Option<OutgoingPermit>,
+    ) {
         let msg_kind = msg.msg_variant().to_string();
         tracing::trace!(target: "network", ?msg_kind, "sending message");
-        self.handle.send(SendMessage { message: msg }.span_wrap());
+        self.handle.send(SendMessage { message: msg, reserved_permit }.span_wrap());
     }
 }
 
@@ -152,11 +169,11 @@ pub(crate) struct PoolSnapshot {
     pub me: PeerId,
     /// Connections which have completed the handshake and are ready
     /// for transmitting messages.
-    pub ready: im::HashMap<PeerId, Arc<Connection>>,
+    pub ready: imbl::HashMap<PeerId, Arc<Connection>>,
     /// Index on `ready` by Connection.owned_account.account_key.
     /// We allow only 1 connection to a peer with the given account_key,
     /// as it is an invalid setup to have 2 nodes acting as the same validator.
-    pub ready_by_account_key: im::HashMap<PublicKey, Arc<Connection>>,
+    pub ready_by_account_key: imbl::HashMap<PublicKey, Arc<Connection>>,
     /// Set of started outbound connections, which are not ready yet.
     /// We need to keep those to prevent a deadlock when 2 peers try
     /// to connect to each other at the same time.
@@ -188,7 +205,7 @@ pub(crate) struct PoolSnapshot {
     /// b. Peer A executes 1 and then attempts 2.
     /// In this scenario A will fail to obtain a permit, because it has already accepted a
     /// connection from B.
-    pub outbound_handshakes: im::HashSet<PeerId>,
+    pub outbound_handshakes: imbl::HashSet<PeerId>,
     /// Inbound end of the loop connection. The outbound end is added to the `ready` set.
     pub loop_inbound: Option<Arc<Connection>>,
 }
@@ -233,6 +250,8 @@ pub(crate) enum PoolError {
     UnexpectedLoopConnection,
     #[error("OutboundHandshakePermit dropped before calling Pool.insert_ready()")]
     PermitDropped,
+    #[error("too many tier3 connections from peers requesting state")]
+    TooManyTier3Requesters,
 }
 
 impl Pool {
@@ -240,9 +259,9 @@ impl Pool {
         Self(Arc::new(ArcMutex::new(PoolSnapshot {
             loop_inbound: None,
             me,
-            ready: im::HashMap::new(),
-            ready_by_account_key: im::HashMap::new(),
-            outbound_handshakes: im::HashSet::new(),
+            ready: imbl::HashMap::new(),
+            ready_by_account_key: imbl::HashMap::new(),
+            outbound_handshakes: imbl::HashSet::new(),
         })))
     }
 
@@ -250,7 +269,13 @@ impl Pool {
         self.0.load()
     }
 
-    pub fn insert_ready(&self, peer: Arc<Connection>) -> Result<(), PoolError> {
+    /// Inserts a connection which completed its handshake. If `max_tier3_requesters` is set,
+    /// at most that many connections with `tier3_requester` set are accepted.
+    pub fn insert_ready(
+        &self,
+        peer: Arc<Connection>,
+        max_tier3_requesters: Option<usize>,
+    ) -> Result<(), PoolError> {
         self.0.try_update(move |mut pool| {
             let id = peer.peer_info.id.clone();
             // We support loopback connections for the purpose of
@@ -289,6 +314,12 @@ impl Pool {
                         return Err(PoolError::PermitDropped);
                     }
                 }
+            }
+            if peer.tier3_requester
+                && let Some(max) = max_tier3_requesters
+                && pool.ready.values().filter(|conn| conn.tier3_requester).count() >= max
+            {
+                return Err(PoolError::TooManyTier3Requesters);
             }
             if pool.ready.insert(id.clone(), peer.clone()).is_some() {
                 return Err(PoolError::AlreadyConnected);
@@ -351,18 +382,21 @@ impl Pool {
     pub fn remove(&self, conn: &Arc<Connection>) {
         self.0.update(|mut pool| {
             match pool.ready.entry(conn.peer_info.id.clone()) {
-                im::hashmap::Entry::Occupied(e) if Arc::ptr_eq(e.get(), conn) => {
+                imbl::hashmap::Entry::Occupied(e) if Arc::ptr_eq(e.get(), conn) => {
                     e.remove_entry();
                 }
                 _ => {}
             }
             if let Some(owned_account) = &conn.owned_account {
                 match pool.ready_by_account_key.entry(owned_account.account_key.clone()) {
-                    im::hashmap::Entry::Occupied(e) if Arc::ptr_eq(e.get(), conn) => {
+                    imbl::hashmap::Entry::Occupied(e) if Arc::ptr_eq(e.get(), conn) => {
                         e.remove_entry();
                     }
                     _ => {}
                 }
+            }
+            if pool.loop_inbound.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                pool.loop_inbound = None;
             }
             ((), pool)
         });
@@ -371,9 +405,21 @@ impl Pool {
     /// Send message to peer that belongs to our active set
     /// Return whether the message is sent or not.
     pub fn send_message(&self, peer_id: PeerId, msg: Arc<PeerMessage>) -> bool {
+        self.send_message_with_permit(peer_id, msg, None)
+    }
+
+    /// Like `send_message`, but forwards a pre-acquired reservation
+    /// against the outgoing-queue limiter. Returns false (and the permit
+    /// is released) if the peer isn't connected.
+    pub fn send_message_with_permit(
+        &self,
+        peer_id: PeerId,
+        msg: Arc<PeerMessage>,
+        reserved_permit: Option<OutgoingPermit>,
+    ) -> bool {
         let pool = self.load();
         if let Some(peer) = pool.ready.get(&peer_id) {
-            peer.send_message(msg);
+            peer.send_message_with_permit(msg, reserved_permit);
             return true;
         }
         tracing::debug!(target: "network",

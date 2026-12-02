@@ -1,4 +1,5 @@
-use crate::client::{StatePartOrHeader, StateRequestHeader, StateRequestPart};
+use crate::client::{StateRequestHeader, StateRequestPart, StateRequestResponse};
+use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 /// Type that belong to the network protocol.
 pub use crate::network_protocol::{
     Disconnect, Handshake, HandshakeFailureReason, PeerMessage, RoutingTableUpdate,
@@ -10,9 +11,9 @@ pub use crate::network_protocol::{
     PartialEncodedChunkResponseMsg, PeerChainInfoV2, PeerInfo, SnapshotHostInfo, StateResponseInfo,
     StateResponseInfoV1, StateResponseInfoV2,
 };
+use crate::recv_permit::RecvMessagePermit;
 use crate::routing::routing_table_view::RoutingTableInfo;
-use crate::spice::data_distribution::SpicePartialDataRequest;
-pub use crate::state_sync::StateSyncResponse;
+use crate::spice::data_distribution::SpiceDataRequest;
 use near_async::messaging::{AsyncSender, Sender};
 use near_async::{MultiSend, MultiSenderFrom, time};
 use near_crypto::PublicKey;
@@ -20,12 +21,13 @@ use near_primitives::block::{ApprovalMessage, Block};
 use near_primitives::epoch_sync::CompressedEpochSyncProof;
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
-use near_primitives::network::{AnnounceAccount, PeerId};
+use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::PartialEncodedChunkWithArcReceipts;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::partial_data::SpicePartialData;
-use near_primitives::state_sync::{PartIdOrHeader, StateRequestAckBody};
+use near_primitives::state_part::StatePartIndex;
+use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
 use near_primitives::stateless_validation::contract_distribution::{
     ChunkContractAccesses, ContractCodeRequest, ContractCodeResponse,
@@ -34,7 +36,7 @@ use near_primitives::stateless_validation::contract_distribution::{
 };
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitnessAck;
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{AccountId, BlockHeight, EpochHeight, ShardId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -223,7 +225,8 @@ impl From<NetworkResponses> for PeerManagerMessageResponse {
 
 #[derive(Clone, strum::AsRefStr, Debug, Eq, PartialEq)]
 pub enum SnapshotHostEvent {
-    /// Triggered when the chain head progresses. Updates the epoch height threshold for discarding old snapshot infos.
+    /// Epoch of the latest block header, sent once header sync has caught up with the network
+    /// and again whenever it changes. Bounds the epochs of the snapshot infos the network keeps.
     ChainProgressed { epoch_height: EpochHeight },
     /// Triggers the network to broadcast the snapshot host info to all peers.
     SnapshotCreated { sync_hash: CryptoHash, epoch_height: EpochHeight, shards: Vec<ShardId> },
@@ -244,26 +247,24 @@ pub enum NetworkRequests {
     /// Request given block headers.
     BlockHeadersRequest { hashes: Vec<CryptoHash>, peer_id: PeerId },
     /// Request state header for given shard and given sync hash.
-    StateRequestHeader { shard_id: ShardId, sync_hash: CryptoHash, sync_prev_prev_hash: CryptoHash },
+    StateRequestHeader { shard_id: ShardId, sync_hash: CryptoHash, snapshot_hash: CryptoHash },
     /// Request state part for given shard and given sync hash.
     StateRequestPart {
         shard_id: ShardId,
         sync_hash: CryptoHash,
-        sync_prev_prev_hash: CryptoHash,
-        part_id: u64,
+        snapshot_hash: CryptoHash,
+        part_idx: StatePartIndex,
     },
     /// Respond to state header request or state part request.
     StateRequestAck {
         shard_id: ShardId,
         sync_hash: CryptoHash,
-        part_id_or_header: PartIdOrHeader,
+        part_or_header: PartOrHeader,
         body: StateRequestAckBody,
         peer_id: PeerId,
     },
     /// Ban given peer.
     BanPeer { peer_id: PeerId, ban_reason: ReasonForBan },
-    /// Announce account
-    AnnounceAccount(AnnounceAccount),
     /// Broadcast information about a hosted snapshot.
     SnapshotHostEvent(SnapshotHostEvent),
 
@@ -283,7 +284,7 @@ pub enum NetworkRequests {
     /// Forwarding a chunk part to a validator tracking the shard
     PartialEncodedChunkForward { account_id: AccountId, forward: PartialEncodedChunkForwardMsg },
     /// Valid transaction but since we are not validators we send this transaction to current validators.
-    ForwardTx(AccountId, SignedTransaction),
+    ForwardTx(AccountId, TransactionEnvelope),
     /// Query transaction status
     TxStatus(AccountId, AccountId, CryptoHash),
     /// Acknowledgement to a chunk's state witness, sent back to the originating chunk producer.
@@ -315,7 +316,7 @@ pub enum NetworkRequests {
     /// Message for a spice chunk endorsement, sent by a chunk validator to all validators.
     SpiceChunkEndorsement(AccountId, SpiceChunkEndorsement),
     /// Message requesting spice partial data.
-    SpicePartialDataRequest { request: SpicePartialDataRequest, producer: AccountId },
+    SpiceDataRequest { request: SpiceDataRequest, producer: AccountId },
     /// SPICE: Message from chunk producer to chunk validators with code-hashes of accessed contracts.
     SpiceChunkContractAccesses(Vec<AccountId>, SpiceChunkContractAccesses),
     /// SPICE: Message from chunk validator to chunk producer requesting missing contract code.
@@ -324,50 +325,11 @@ pub enum NetworkRequests {
     SpiceContractCodeResponse(AccountId, SpiceContractCodeResponse),
 }
 
-#[derive(Debug, strum::IntoStaticStr)]
-pub enum StateSyncEvent {
-    StatePartReceived(ShardId, u64),
-}
-
 /// Combines peer address info, chain.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FullPeerInfo {
     pub peer_info: PeerInfo,
     pub chain_info: PeerChainInfo,
-}
-
-/// These are the information needed for highest height peers. For these peers, we guarantee that
-/// the height and hash of the latest block are set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighestHeightPeerInfo {
-    pub peer_info: PeerInfo,
-    /// Chain Id and hash of genesis block.
-    pub genesis_id: GenesisId,
-    /// Height and hash of the highest block we've ever received from the peer
-    pub highest_block_height: BlockHeight,
-    /// Hash of the latest block
-    pub highest_block_hash: CryptoHash,
-    /// Shards that the peer is tracking.
-    pub tracked_shards: Vec<ShardId>,
-    /// Denote if a node is running in archival mode or not.
-    pub archival: bool,
-}
-
-impl From<FullPeerInfo> for Option<HighestHeightPeerInfo> {
-    fn from(p: FullPeerInfo) -> Self {
-        if p.chain_info.last_block.is_some() {
-            Some(HighestHeightPeerInfo {
-                peer_info: p.peer_info,
-                genesis_id: p.chain_info.genesis_id,
-                highest_block_height: p.chain_info.last_block.unwrap().height,
-                highest_block_hash: p.chain_info.last_block.unwrap().hash,
-                tracked_shards: p.chain_info.tracked_shards,
-                archival: p.chain_info.archival,
-            })
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -417,7 +379,6 @@ pub struct NetworkInfo {
     pub connected_peers: Vec<ConnectedPeerInfo>,
     pub num_connected_peers: usize,
     pub peer_max_count: u32,
-    pub highest_height_peers: Vec<HighestHeightPeerInfo>,
     pub sent_bytes_per_sec: u64,
     pub received_bytes_per_sec: u64,
     /// Accounts of known block and chunk producers from routing table.
@@ -442,12 +403,20 @@ pub enum NetworkResponses {
     SelectedDestination(PeerId),
 }
 
+/// `NetworkRequests` plus a pre-acquired outgoing-queue permit. Used when the sender has already
+/// reserved bytes in the `OutgoingQueueLimiter`.
+#[derive(Debug)]
+pub struct NetworkRequestWithPermit {
+    pub request: NetworkRequests,
+    pub permit: OutgoingPermit,
+}
+
 #[derive(Clone, MultiSend, MultiSenderFrom)]
 pub struct PeerManagerAdapter {
     pub async_request_sender: AsyncSender<PeerManagerMessageRequest, PeerManagerMessageResponse>,
     pub request_sender: Sender<PeerManagerMessageRequest>,
+    pub request_with_permit_sender: Sender<NetworkRequestWithPermit>,
     pub set_chain_info_sender: Sender<SetChainInfo>,
-    pub state_sync_event_sender: Sender<StateSyncEvent>,
 }
 
 #[derive(Clone, MultiSend, MultiSenderFrom)]
@@ -457,8 +426,8 @@ pub struct PeerManagerSenderForNetwork {
 
 #[derive(Clone, MultiSend, MultiSenderFrom)]
 pub struct StateRequestSenderForNetwork {
-    pub state_request_header: AsyncSender<StateRequestHeader, Option<StatePartOrHeader>>,
-    pub state_request_part: AsyncSender<StateRequestPart, Option<StatePartOrHeader>>,
+    pub state_request_header: AsyncSender<StateRequestHeader, StateRequestResponse>,
+    pub state_request_part: AsyncSender<StateRequestPart, StateRequestResponse>,
 }
 
 #[cfg(test)]
@@ -513,7 +482,6 @@ mod tests {
     #[test]
     fn test_struct_size() {
         assert_size!(PeerInfo);
-        assert_size!(AnnounceAccount);
         assert_size!(RawRoutedMessage);
         assert_size!(RoutedMessage);
         assert_size!(KnownPeerState);
@@ -563,13 +531,18 @@ pub struct AccountIdOrPeerTrackingShard {
     pub min_height: BlockHeight,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 /// An inbound request to which a response should be sent over Tier3
 pub struct Tier3Request {
     /// Target peer to send the response to
     pub peer_info: PeerInfo,
+    /// Requests routed over Tier2 are acknowledged over Tier2, and the response is sent over a
+    /// Tier3 connection to `peer_info.addr`. Requests received directly over a Tier3 connection
+    /// opened by the requester are answered over that connection.
+    pub is_direct: bool,
     /// Contents of the request
     pub body: Tier3RequestBody,
+    pub recv_permit: RecvMessagePermit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, strum::IntoStaticStr)]
@@ -582,7 +555,7 @@ pub enum Tier3RequestBody {
 pub struct StatePartRequestBody {
     pub shard_id: ShardId,
     pub sync_hash: CryptoHash,
-    pub part_id: u64,
+    pub part_idx: StatePartIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

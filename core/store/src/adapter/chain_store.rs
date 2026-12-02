@@ -1,5 +1,6 @@
 use super::{StoreAdapter, StoreUpdateAdapter, StoreUpdateHolder};
 use crate::db::{GC_STOP_HEIGHT_KEY, SPICE_EXECUTION_HEAD_KEY, SPICE_FINAL_EXECUTION_HEAD_KEY};
+use crate::light_client_block::StoredLightClientBlock;
 use crate::{
     CHUNK_TAIL_KEY, DBCol, FINAL_HEAD_KEY, FORK_TAIL_KEY, HEAD_KEY, HEADER_HEAD_KEY,
     LARGEST_TARGET_HEIGHT_KEY, Store, StoreUpdate, TAIL_KEY, get_genesis_height,
@@ -7,21 +8,19 @@ use crate::{
 use near_chain_primitives::Error;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::hash::CryptoHash;
-use near_primitives::merkle::{MerklePath, PartialMerkleTree};
+use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptToTxInfo};
-use near_primitives::sharding::{ReceiptProof, ShardProof};
+use near_primitives::shard_layout::ShardUId;
+use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardProof};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey};
-use near_primitives::transaction::{
-    ExecutionOutcomeWithId, ExecutionOutcomeWithProof, SignedTransaction,
-};
-use near_primitives::types::{BlockHeight, EpochId, NumBlocks, ShardId};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
+use near_primitives::types::{BlockHeight, EpochId, NumBlocks, ShardId, SpiceChunkId};
 use near_primitives::utils::{
     get_block_shard_id, get_outcome_id_block_hash, get_receipt_proof_key,
     get_receipt_proof_target_shard_prefix, index_to_bytes,
 };
 use near_primitives::views::LightClientBlockView;
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
@@ -98,12 +97,26 @@ impl ChainStoreAdapter {
         )
     }
 
-    /// The chain final head. It is guaranteed to be monotonically increasing.
+    /// The chain final head, as established by block processing. It is monotonically
+    /// increasing, with the exception of state sync resetting it back to genesis.
     pub fn final_head(&self) -> Result<Arc<Tip>, Error> {
         option_to_not_found(
             self.store.caching_get_ser(DBCol::BlockMisc, FINAL_HEAD_KEY),
             "FINAL HEAD",
         )
+    }
+
+    /// Tip of the last final block as the head's header records it, or [`Self::final_head`]
+    /// while the head records none, as genesis and the first blocks after it do.
+    ///
+    /// Derived from headers, so the block body may not be present.
+    pub fn last_final_block_tip(&self) -> Result<Arc<Tip>, Error> {
+        let last_final_block = *self.head_header()?.last_final_block();
+        if last_final_block == CryptoHash::default() {
+            return self.final_head();
+        }
+        let last_final_header = self.get_block_header(&last_final_block)?;
+        Ok(Arc::new(Tip::from_header(last_final_header.as_ref())))
     }
 
     pub fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error> {
@@ -152,15 +165,15 @@ impl ChainStoreAdapter {
         self.store.exists(DBCol::Block, h.as_ref())
     }
 
-    /// Get block header.
-    pub fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
-        option_to_not_found(
-            self.store.caching_get_ser(DBCol::BlockHeader, h.as_ref()),
-            format_args!("BLOCK HEADER: {}", h),
-        )
+    /// Get block header, if stored.
+    pub fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        self.store.caching_get_ser(DBCol::BlockHeader, h.as_ref())
     }
 
-    /// Get block height.
+    pub fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
+        option_to_not_found(self.get_block_header_if_exists(h), format_args!("BLOCK HEADER: {}", h))
+    }
+
     pub fn get_block_height(&self, hash: &CryptoHash) -> Result<BlockHeight, Error> {
         if hash == &CryptoHash::default() {
             Ok(self.get_or_init_genesis_height())
@@ -169,7 +182,6 @@ impl ChainStoreAdapter {
         }
     }
 
-    /// Get previous header.
     pub fn get_previous_header(&self, header: &BlockHeader) -> Result<Arc<BlockHeader>, Error> {
         self.get_block_header(header.prev_hash())
     }
@@ -191,7 +203,6 @@ impl ChainStoreAdapter {
         self.store.get_ser(DBCol::BlockPerHeight, &index_to_bytes(height)).unwrap_or_default()
     }
 
-    /// Returns a HashSet of Header Hashes for current Height
     pub fn get_all_header_hashes_by_height(&self, height: BlockHeight) -> HashSet<CryptoHash> {
         self.store.get_ser(DBCol::HeaderHashesByHeight, &index_to_bytes(height)).unwrap_or_default()
     }
@@ -205,11 +216,45 @@ impl ChainStoreAdapter {
         self.get_block_header(&hash)
     }
 
+    /// Returns if given block header is on the current chain.
+    ///
+    /// This is done by fetching header by height and checking that it's the
+    /// same one as provided.
+    pub fn is_on_current_chain(&self, header: &BlockHeader) -> Result<bool, Error> {
+        let chain_header = self.get_block_header_by_height(header.height())?;
+        Ok(chain_header.hash() == header.hash())
+    }
+
     pub fn get_next_block_hash(&self, hash: &CryptoHash) -> Result<CryptoHash, Error> {
         option_to_not_found(
             self.store.get_ser(DBCol::NextBlockHashes, hash.as_ref()),
             format_args!("NEXT BLOCK HASH: {}", hash),
         )
+    }
+
+    /// The height of the canonical block that includes `chunk`, which the unique ids of its
+    /// external calls need. `None` when it holds none, or no block on the canonical chain
+    /// includes it: a fork block, or none at all. That block can only be a child of the block
+    /// the chunk was made on.
+    // TODO(spice): look for a fork block in `all_next_block_hashes`.
+    pub fn get_external_call_height_included(
+        &self,
+        chunk: &ShardChunk,
+    ) -> Result<Option<BlockHeight>, Error> {
+        if !chunk.to_transactions().iter().any(|tx| tx.as_unsigned().is_some()) {
+            return Ok(None);
+        }
+        let block_hash = match self.get_next_block_hash(chunk.prev_block()) {
+            Ok(block_hash) => block_hash,
+            Err(Error::DBNotFoundErr(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let block = self.get_block(&block_hash)?;
+        let included = block
+            .chunks()
+            .iter()
+            .any(|header| header.is_new_chunk() && header.chunk_hash() == chunk.chunk_hash());
+        Ok(included.then(|| block.header().height()))
     }
 
     pub fn get_outgoing_receipts(
@@ -283,7 +328,7 @@ impl ChainStoreAdapter {
         self.store.exists(DBCol::receipt_proofs(), &key)
     }
 
-    pub fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<SignedTransaction>> {
+    pub fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>> {
         self.store.get_ser(DBCol::Transactions, tx_hash.as_ref())
     }
 
@@ -329,7 +374,9 @@ impl ChainStoreAdapter {
         hash: &CryptoHash,
     ) -> Result<Arc<LightClientBlockView>, Error> {
         option_to_not_found(
-            self.store.get_ser(DBCol::EpochLightClientBlocks, hash.as_ref()),
+            self.store
+                .get_ser::<StoredLightClientBlock>(DBCol::EpochLightClientBlocks, hash.as_ref())
+                .map(|stored| Arc::new(LightClientBlockView::from(stored))),
             format_args!("EPOCH LIGHT CLIENT BLOCK: {}", hash),
         )
     }
@@ -347,6 +394,24 @@ impl ChainStoreAdapter {
             .get_ser(DBCol::TransactionResultForBlock, &get_outcome_id_block_hash(id, block_hash))
     }
 
+    /// Whether `outcome_id` in block `block_hash` is a transaction's outcome rather than a receipt's.
+    pub fn is_transaction_outcome(&self, outcome_id: &CryptoHash, block_hash: &CryptoHash) -> bool {
+        self.store.exists(DBCol::Transactions, outcome_id.as_ref())
+            || self.get_external_call_hash(outcome_id, block_hash).is_some()
+    }
+
+    /// The hash of the external call whose copy in block `block_hash` has unique id `unique_id`.
+    pub fn get_external_call_hash(
+        &self,
+        unique_id: &CryptoHash,
+        block_hash: &CryptoHash,
+    ) -> Option<CryptoHash> {
+        self.store.get_ser(
+            DBCol::ExternalCallTransactions,
+            &get_outcome_id_block_hash(unique_id, block_hash),
+        )
+    }
+
     /// Returns the receipt-to-tx origin info for a given receipt_id, if stored.
     pub fn get_receipt_to_tx(&self, receipt_id: &CryptoHash) -> Option<ReceiptToTxInfo> {
         self.store.get_ser(DBCol::ReceiptToTx, receipt_id.as_ref())
@@ -361,6 +426,67 @@ impl ChainStoreAdapter {
         self.store
             .get_ser(DBCol::OutcomeIds, &get_block_shard_id(block_hash, shard_id))
             .unwrap_or_default()
+    }
+
+    /// For spice, the block that certified `chunk_id`'s execution result, or
+    /// `None` when the chunk is not yet certified (as of the final head).
+    pub fn get_chunk_certifying_block(&self, chunk_id: &SpiceChunkId) -> Option<CryptoHash> {
+        self.store.get_ser(
+            DBCol::chunk_certifying_block(),
+            &get_block_shard_id(&chunk_id.block_hash, chunk_id.shard_id),
+        )
+    }
+
+    /// For spice, whether the chunks of `block_hash` in all of `shard_ids` are certified (as of
+    /// the final head).
+    pub fn are_chunks_certified(
+        &self,
+        block_hash: &CryptoHash,
+        shard_ids: impl IntoIterator<Item = ShardId>,
+    ) -> bool {
+        shard_ids.into_iter().all(|shard_id| {
+            let chunk_id = SpiceChunkId { block_hash: *block_hash, shard_id };
+            self.get_chunk_certifying_block(&chunk_id).is_some()
+        })
+    }
+
+    /// For spice, whether this node has applied the chunks of `block_hash` in all of
+    /// `shard_uids`: the chunk executor can lag behind certification.
+    pub fn are_chunks_applied(
+        &self,
+        block_hash: &CryptoHash,
+        shard_uids: impl IntoIterator<Item = ShardUId>,
+    ) -> Result<bool, Error> {
+        let chunk_store = self.chunk_store();
+        for shard_uid in shard_uids {
+            match chunk_store.get_chunk_extra(block_hash, &shard_uid) {
+                Ok(_) => {}
+                Err(Error::DBNotFoundErr(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Hashes of every processed block descending from `start`, `start` excluded, in
+    /// increasing height order.
+    pub fn get_processed_descendants(&self, start: &Tip) -> Result<Vec<CryptoHash>, Error> {
+        let head_height = self.head()?.height;
+        let mut descendants = HashSet::from([start.last_block_hash]);
+        let mut ordered = Vec::new();
+        for height in start.height + 1..=head_height {
+            let mut block_hashes: Vec<CryptoHash> =
+                self.get_all_block_hashes_by_height(height).values().flatten().copied().collect();
+            block_hashes.sort();
+            for block_hash in block_hashes {
+                let header = self.get_block_header(&block_hash)?;
+                if descendants.contains(header.prev_hash()) {
+                    descendants.insert(block_hash);
+                    ordered.push(block_hash);
+                }
+            }
+        }
+        Ok(ordered)
     }
 
     /// Returns a vector of all known processed next block hashes.
@@ -383,7 +509,6 @@ impl ChainStoreAdapter {
         self.store.get_ser(DBCol::StateSyncHashes, epoch_id.as_ref())
     }
 
-    /// Get height of genesis
     pub fn get_genesis_height(&self) -> BlockHeight {
         self.get_or_init_genesis_height()
     }
@@ -400,10 +525,9 @@ impl Into<StoreUpdate> for ChainStoreUpdateAdapter<'static> {
 }
 
 impl ChainStoreUpdateAdapter<'static> {
-    pub fn commit(self) -> io::Result<()> {
+    pub fn commit(self) {
         let store_update: StoreUpdate = self.into();
         store_update.commit();
-        Ok(())
     }
 }
 
@@ -451,7 +575,11 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
     }
 
     pub fn set_block_height(&mut self, hash: &CryptoHash, height: BlockHeight) {
-        self.store_update.set_ser(DBCol::BlockHeight, &borsh::to_vec(&height).unwrap(), hash);
+        self.store_update.set_ser(DBCol::BlockHeight, &index_to_bytes(height), hash);
+    }
+
+    pub fn delete_block_height(&mut self, height: BlockHeight) {
+        self.store_update.delete(DBCol::BlockHeight, &index_to_bytes(height));
     }
 
     pub fn set_header_head(&mut self, header_head: &Tip) {
@@ -485,6 +613,19 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         );
     }
 
+    pub fn set_incoming_receipt(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        incoming_receipts: &[ReceiptProof],
+    ) {
+        self.store_update.set_ser(
+            DBCol::IncomingReceipts,
+            &get_block_shard_id(block_hash, shard_id),
+            &incoming_receipts,
+        );
+    }
+
     /// Writes the `ProcessedReceiptIds` metadata index and increments the
     /// refcount of each processed `Receipt` (the `DBCol::Receipts` rc-column).
     /// The caller builds `metadata` (including any `ReceiptToTxGc` markers gated
@@ -511,23 +652,21 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         }
     }
 
-    /// Unlike `ChainStoreUpdate::save_outcomes_with_proofs`, this method does not
-    /// consult the `save_tx_outcomes` config gate — the caller decides whether to
-    /// invoke it.
+    /// This method does not consult the `save_tx_outcomes` config gate; the caller
+    /// decides whether to invoke it.
     pub fn set_outcomes_with_proofs(
         &mut self,
         block_hash: &CryptoHash,
         shard_id: ShardId,
-        outcomes: Vec<ExecutionOutcomeWithId>,
-        proofs: Vec<MerklePath>,
+        outcomes: &[(CryptoHash, ExecutionOutcomeWithProof)],
     ) {
         let mut outcome_ids = Vec::with_capacity(outcomes.len());
-        for (outcome_with_id, proof) in outcomes.into_iter().zip(proofs.into_iter()) {
-            outcome_ids.push(outcome_with_id.id);
+        for (outcome_id, outcome_with_proof) in outcomes {
+            outcome_ids.push(*outcome_id);
             self.store_update.insert_ser(
                 DBCol::TransactionResultForBlock,
-                &get_outcome_id_block_hash(&outcome_with_id.id, block_hash),
-                &ExecutionOutcomeWithProof { outcome: outcome_with_id.outcome, proof },
+                &get_outcome_id_block_hash(outcome_id, block_hash),
+                outcome_with_proof,
             );
         }
         self.store_update.set_ser(
@@ -543,6 +682,22 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
     pub fn set_receipt_to_tx(&mut self, receipt_to_tx: &[(CryptoHash, ReceiptToTxInfo)]) {
         for (receipt_id, info) in receipt_to_tx {
             self.store_update.insert_ser(DBCol::ReceiptToTx, receipt_id.as_ref(), info);
+        }
+    }
+
+    /// Records the transaction hash of each external call copy in block `block_hash`, keyed by the
+    /// copy's unique id.
+    pub fn set_external_call_hashes(
+        &mut self,
+        block_hash: &CryptoHash,
+        external_calls: &[(CryptoHash, CryptoHash)],
+    ) {
+        for (unique_id, tx_hash) in external_calls {
+            self.store_update.insert_ser(
+                DBCol::ExternalCallTransactions,
+                &get_outcome_id_block_hash(unique_id, block_hash),
+                tx_hash,
+            );
         }
     }
 
@@ -590,7 +745,7 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
     /// than the current head (or none is set). The execution-head scan only moves
     /// forward by construction; this is belt-and-suspenders against an
     /// out-of-order / fork re-run. Differs from
-    /// `ChainStoreUpdate::save_spice_execution_head`, which is unconditional.
+    /// `Self::set_spice_execution_head`, which is unconditional.
     ///
     /// Same intra-update caveat as `update_spice_final_execution_head`: the check
     /// reads the committed `Store`, not pending writes in this `StoreUpdate`. Safe
@@ -615,6 +770,19 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         let ShardProof { from_shard_id, to_shard_id, .. } = receipt_proof.1;
         let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
         self.store_update.set_ser(DBCol::receipt_proofs(), &key, receipt_proof);
+    }
+
+    /// For spice, records a chunk's certifying block; written once, at finality.
+    pub fn set_chunk_certifying_block(
+        &mut self,
+        chunk_id: &SpiceChunkId,
+        certifying_block_hash: &CryptoHash,
+    ) {
+        self.store_update.insert_ser(
+            DBCol::chunk_certifying_block(),
+            &get_block_shard_id(&chunk_id.block_hash, chunk_id.shard_id),
+            certifying_block_hash,
+        );
     }
 }
 

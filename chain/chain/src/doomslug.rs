@@ -133,9 +133,7 @@ struct DoomslugApprovalsTrackersAtHeight {
     last_approval_per_account: HashMap<AccountId, ApprovalInner>,
 }
 
-/// Contains all the logic for Doomslug, but no integration with chain or storage. The integration
-/// happens via `PersistentDoomslug` struct. The split is to simplify testing of the logic separate
-/// from the chain.
+/// Contains all the logic for Doomslug, but no integration with chain or storage.
 pub struct Doomslug {
     clock: Clock,
     /// How many approvals to have before producing a block. In production should be always
@@ -422,7 +420,6 @@ impl Doomslug {
         }
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_disable(&mut self) {
         self.threshold_mode = DoomslugThresholdMode::NoApprovals
     }
@@ -485,6 +482,9 @@ impl Doomslug {
     /// # Returns
     /// A vector of approvals that need to be sent to other block producers as a result of processing
     /// the timers
+    ///
+    /// Note: when adding or changing the conditions under which this method does something,
+    /// make the same change in `next_timer_deadline`.
     #[must_use]
     pub fn process_timer(&mut self, signer: &Option<Arc<ValidatorSigner>>) -> Vec<Approval> {
         let now = self.clock.now();
@@ -560,6 +560,23 @@ impl Doomslug {
         }
 
         ret
+    }
+
+    /// Returns the earliest time at which `process_timer` sends an endorsement
+    /// or a skip message. Calling `process_timer` before that time has no
+    /// effect. Must be kept in sync with the conditions in `process_timer`.
+    #[cfg(test)]
+    pub(crate) fn next_timer_deadline(&self) -> Instant {
+        let largest_final_height = self.largest_final_height.get();
+        let heights_since_final = self.timer.height.saturating_sub(largest_final_height);
+        let skip_delay = self.timer.get_delay(heights_since_final);
+        let skip_deadline = self.timer.started + skip_delay;
+        if !self.endorsement_pending {
+            return skip_deadline;
+        }
+        let endorsement_delay = self.timer.endorsement_delay.get();
+        let endorsement_deadline = self.timer.last_endorsement_sent + endorsement_delay;
+        endorsement_deadline.min(skip_deadline)
     }
 
     fn create_approval(
@@ -658,7 +675,7 @@ impl Doomslug {
     }
 
     /// Records an approval message, and return whether the block has passed the threshold / ready
-    /// to be produced without waiting any further. See the comment for `DoomslugApprovalTracker::process_approval`
+    /// to be produced without waiting any further. See the comment for `DoomslugApprovalsTracker::process_approval`
     /// for details
     #[must_use]
     fn on_approval_message_internal(
@@ -842,7 +859,7 @@ mod tests {
         // Same tip => no approval
         assert_eq!(ds.process_timer(&signer), vec![]);
 
-        // The block was `ds_final` and therefore started the timer. Try checking before one second expires
+        // The block was doomslug-final and therefore started the timer. Try checking before one second expires
         clock.advance(Duration::milliseconds(599));
         assert_eq!(ds.process_timer(&signer), vec![]);
 

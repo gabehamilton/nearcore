@@ -1,5 +1,5 @@
 use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::test_env::TestEnv;
+use crate::env::test_env::{TestEnv, state_root_at};
 use assert_matches::assert_matches;
 use near_async::futures::TokioRuntimeFutureSpawner;
 use near_async::time::{Clock, Duration};
@@ -14,21 +14,19 @@ use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Tip;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state::FlatStateValue;
-use near_primitives::state_part::{PartId, StatePart};
+use near_primitives::state_part::{StatePart, StatePartId};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, BlockHeight, ShardId};
 use near_primitives::validator_signer::{EmptyValidatorSigner, InMemoryValidatorSigner};
 use near_primitives::views::{QueryRequest, QueryResponseKind};
 use near_store::Store;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
-use nearcore::state_sync::StateSyncDumper;
+use nearcore::state_sync_dumper::StateSyncDumper;
 use std::sync::Arc;
 
 #[test]
 /// Produce several blocks, wait for the state dump thread to notice and
 /// write files to a temp dir.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_dump() {
     init_test_logger();
 
@@ -94,13 +92,13 @@ fn slow_test_state_dump() {
 
         for shard_id in shard_ids {
             let num_parts = 1;
-            for part_id in 0..num_parts {
+            for part_idx in 0..num_parts {
                 let path = root_dir.path().join(external_storage_location(
                     "unittest",
                     &epoch_id,
                     epoch_height,
                     shard_id,
-                    &StateFileType::StatePart { part_id, num_parts },
+                    &StateFileType::StatePart { part_idx, num_parts },
                 ));
                 if std::fs::read(&path).is_err() {
                     tracing::info!(?path, "missing");
@@ -214,7 +212,7 @@ fn run_state_sync_with_dumped_parts(
         let block = env.clients[0].produce_block(i).unwrap().unwrap();
         blocks.push(block.clone());
         env.process_block(0, block.clone(), Provenance::PRODUCED);
-        env.process_block(1, block.clone(), Provenance::NONE);
+        env.process_block(1, block, Provenance::NONE);
     }
 
     // check that the new account exists
@@ -226,7 +224,7 @@ fn run_state_sync_with_dumped_parts(
         .runtime_adapter
         .query(
             shard_uid,
-            &head_block.chunks()[0].prev_state_root(),
+            &state_root_at(&env.clients[0], &head_block, shard_uid),
             head.height,
             0,
             &head.prev_block_hash,
@@ -265,7 +263,7 @@ fn run_state_sync_with_dumped_parts(
         .state_sync_adapter
         .get_state_response_header(shard_id, sync_hash)
         .unwrap();
-    let state_root = state_sync_header.chunk_prev_state_root();
+    let state_root = state_sync_header.synced_state_root();
     let num_parts = state_sync_header.num_state_parts();
 
     for attempt in 0.. {
@@ -275,13 +273,13 @@ fn run_state_sync_with_dumped_parts(
         assert_ne!(shard_ids.len(), 0);
 
         for shard_id in shard_ids {
-            for part_id in 0..num_parts {
+            for part_idx in 0..num_parts {
                 let path = root_dir.path().join(external_storage_location(
                     &config.chain_id,
                     &epoch_id,
                     epoch_height,
                     shard_id,
-                    &StateFileType::StatePart { part_id, num_parts },
+                    &StateFileType::StatePart { part_idx, num_parts },
                 ));
                 if std::fs::read(&path).is_err() {
                     tracing::info!(?path, "dumping node: missing");
@@ -309,28 +307,23 @@ fn run_state_sync_with_dumped_parts(
         .unwrap();
     let runtime_client_1 = Arc::clone(&env.clients[1].runtime_adapter);
     let mut store_update = runtime_client_1.store().store_update();
-    assert!(
-        runtime_client_1
-            .get_flat_storage_manager()
-            .remove_flat_storage_for_shard(
-                ShardUId::single_shard(),
-                &mut store_update.flat_store_update()
-            )
-            .unwrap()
-    );
+    assert!(runtime_client_1.get_flat_storage_manager().remove_flat_storage_for_shard(
+        ShardUId::single_shard(),
+        &mut store_update.flat_store_update()
+    ));
     store_update.commit();
     let shard_id = ShardId::new(0);
-    for part_id in 0..num_parts {
+    for part_idx in 0..num_parts {
         let path = root_dir.path().join(external_storage_location(
             &config.chain_id,
             &epoch_id,
             epoch_height,
             shard_id,
-            &StateFileType::StatePart { part_id, num_parts },
+            &StateFileType::StatePart { part_idx, num_parts },
         ));
         let bytes = std::fs::read(&path).expect("Part file not found. It should exist");
         let part = StatePart::from_bytes(bytes).unwrap();
-        let part_id = PartId::new(part_id, num_parts);
+        let part_id = StatePartId::new(part_idx, num_parts);
         runtime_client_1
             .apply_state_part(shard_id, &state_root, part_id, &part, &epoch_id)
             .unwrap();
@@ -343,7 +336,7 @@ fn run_state_sync_with_dumped_parts(
     let synced_block_tip = Tip::from_header(&synced_block_header);
     let response = env.clients[1].runtime_adapter.query(
         ShardUId::single_shard(),
-        &synced_block.chunks()[0].prev_state_root(),
+        &state_root_at(&env.clients[1], &synced_block, ShardUId::single_shard()),
         synced_block_tip.height,
         0,
         &synced_block_tip.prev_block_hash,
@@ -397,48 +390,36 @@ fn run_state_sync_with_dumped_parts(
 /// - the dumping node's head is in new epoch but final block is not;
 /// - the dumping node's head and final block are in same epoch
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_2_non_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(false, 2, 8);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_2_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(true, 2, 8);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_3_non_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(false, 3, 8);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_3_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(true, 3, 8);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_4_non_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(false, 4, 8);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_state_sync_with_dumped_parts_4_final() {
     init_test_logger();
     run_state_sync_with_dumped_parts(true, 4, 8);

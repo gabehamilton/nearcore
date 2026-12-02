@@ -5,13 +5,13 @@ use near_chain::Error;
 use near_chain::state_sync::ChainStateSyncAdapter;
 use near_chain::types::RuntimeAdapter;
 use near_epoch_manager::EpochManagerAdapter;
-use near_network::client::{StatePartOrHeader, StateRequestHeader, StateRequestPart};
+use near_network::client::{
+    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
+};
 use near_network::types::{StateResponseInfo, StateResponseInfoV2};
 use near_primitives::hash::CryptoHash;
-use near_primitives::state_part::StatePart;
-use near_primitives::state_sync::{
-    ShardStateSyncResponse, ShardStateSyncResponseHeader, ShardStateSyncResponseHeaderV2,
-};
+use near_primitives::state_part::{StatePart, StatePartIndex};
+use near_primitives::state_sync::{ShardStateSyncResponse, ShardStateSyncResponseHeader};
 use near_primitives::types::ShardId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use parking_lot::Mutex;
@@ -177,16 +177,9 @@ impl StateRequestActor {
 fn new_header_response(
     shard_id: ShardId,
     sync_hash: CryptoHash,
-    header: ShardStateSyncResponseHeaderV2,
+    header: ShardStateSyncResponseHeader,
 ) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_header(Some(header));
-    let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
-    let info = StateResponseInfo::V2(Box::new(state_response_info));
-    StatePartOrHeader(Box::new(info))
-}
-
-fn new_header_response_empty(shard_id: ShardId, sync_hash: CryptoHash) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_header(None);
+    let state_response = ShardStateSyncResponse::new_from_header(header);
     let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
     let info = StateResponseInfo::V2(Box::new(state_response_info));
     StatePartOrHeader(Box::new(info))
@@ -195,25 +188,17 @@ fn new_header_response_empty(shard_id: ShardId, sync_hash: CryptoHash) -> StateP
 fn new_part_response(
     shard_id: ShardId,
     sync_hash: CryptoHash,
-    part_id: u64,
-    part: Option<StatePart>,
+    part_idx: StatePartIndex,
+    part: StatePart,
 ) -> StatePartOrHeader {
-    let part = part.map(|part| (part_id, part));
-    let state_response = ShardStateSyncResponse::new_from_part(part);
+    let state_response = ShardStateSyncResponse::new_from_part(part_idx, part);
     let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
     let info = StateResponseInfo::V2(Box::new(state_response_info));
     StatePartOrHeader(Box::new(info))
 }
 
-fn new_part_response_empty(shard_id: ShardId, sync_hash: CryptoHash) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_part(None);
-    let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
-    let info = StateResponseInfo::V2(Box::new(state_response_info));
-    StatePartOrHeader(Box::new(info))
-}
-
-impl Handler<StateRequestHeader, Option<StatePartOrHeader>> for StateRequestActor {
-    fn handle(&mut self, msg: StateRequestHeader) -> Option<StatePartOrHeader> {
+impl Handler<StateRequestHeader, StateRequestResponse> for StateRequestActor {
+    fn handle(&mut self, msg: StateRequestHeader) -> StateRequestResponse {
         let StateRequestHeader { shard_id, sync_hash } = msg;
         let _timer = metrics::STATE_SYNC_REQUEST_TIME
             .with_label_values(&["StateRequestHeader"])
@@ -225,14 +210,14 @@ impl Handler<StateRequestHeader, Option<StatePartOrHeader>> for StateRequestActo
         if self.throttle_state_sync_request() {
             tracing::debug!(target: "sync", "throttling state sync request for shard");
             metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
-            return None;
+            return StateRequestResponse::Busy;
         }
 
         if self.validate_sync_hash(&sync_hash) == SyncHashValidationResult::Rejected {
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
                 .with_label_values(&["header", "failed"])
                 .inc();
-            return None;
+            return StateRequestResponse::Error;
         }
 
         let header = self.state_sync_adapter.get_state_response_header(shard_id, sync_hash);
@@ -241,54 +226,46 @@ impl Handler<StateRequestHeader, Option<StatePartOrHeader>> for StateRequestActo
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
                 .with_label_values(&["header", "failed"])
                 .inc();
-            return Some(new_header_response_empty(shard_id, sync_hash));
+            return StateRequestResponse::Error;
         };
-        let ShardStateSyncResponseHeader::V2(header) = header else {
-            tracing::warn!(target: "sync", "invalid state sync header format");
-            metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
-                .with_label_values(&["header", "failed"])
-                .inc();
-            return None;
-        };
-
         metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["header", "success"]).inc();
         let response = new_header_response(shard_id, sync_hash, header);
-        Some(response)
+        StateRequestResponse::Respond(response)
     }
 }
 
-impl Handler<StateRequestPart, Option<StatePartOrHeader>> for StateRequestActor {
-    fn handle(&mut self, msg: StateRequestPart) -> Option<StatePartOrHeader> {
-        let StateRequestPart { shard_id, sync_hash, part_id } = msg;
+impl Handler<StateRequestPart, StateRequestResponse> for StateRequestActor {
+    fn handle(&mut self, msg: StateRequestPart) -> StateRequestResponse {
+        let StateRequestPart { shard_id, sync_hash, part_idx } = msg;
         let _timer =
             metrics::STATE_SYNC_REQUEST_TIME.with_label_values(&["StateRequestPart"]).start_timer();
         let _span =
-            tracing::debug_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_id)
+            tracing::debug_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_idx)
                 .entered();
 
         tracing::debug!(target: "sync", "handle state request part");
 
         if self.throttle_state_sync_request() {
             metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
-            return None;
+            return StateRequestResponse::Busy;
         }
 
         if self.validate_sync_hash(&sync_hash) == SyncHashValidationResult::Rejected {
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
-            return None;
+            return StateRequestResponse::Error;
         }
 
         tracing::debug!(target: "sync", "computing state request part");
-        let part = self.state_sync_adapter.get_state_response_part(shard_id, part_id, sync_hash);
+        let part = self.state_sync_adapter.get_state_response_part(shard_id, part_idx, sync_hash);
         let Ok(part) = part else {
             tracing::warn!(target: "sync", ?part, "cannot build state part");
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
-            return Some(new_part_response_empty(shard_id, sync_hash));
+            return StateRequestResponse::Error;
         };
         tracing::trace!(target: "sync", "finished computation for state request part");
 
         metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "success"]).inc();
-        let response = new_part_response(shard_id, sync_hash, part_id, Some(part));
-        Some(response)
+        let response = new_part_response(shard_id, sync_hash, part_idx, part);
+        StateRequestResponse::Respond(response)
     }
 }

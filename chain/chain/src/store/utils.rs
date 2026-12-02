@@ -9,6 +9,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ShardChunk, ShardChunkHeader};
 use near_primitives::state_sync::ReceiptProofResponse;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::chunk_store::ChunkStoreAdapter;
@@ -51,14 +52,18 @@ pub fn get_block_header_on_chain_by_height(
     chain_store.get_block_header(&hash)
 }
 
-/// For a given transaction, it expires if the block that the chunk points to is more than `validity_period`
-/// ahead of the block that has `base_block_hash`.
+/// For a given transaction, it expires if the block that the chunk points to is more than `transaction_validity_period`
+/// ahead of the block that has `base_block_hash`. A transaction without a `base_block_hash` (an
+/// ECC) never expires.
 pub fn check_transaction_validity_period(
     chain_store: &ChainStoreAdapter,
     prev_block_header: &BlockHeader,
-    base_block_hash: &CryptoHash,
+    base_block_hash: Option<&CryptoHash>,
     transaction_validity_period: BlockHeightDelta,
 ) -> Result<(), InvalidTxError> {
+    let Some(base_block_hash) = base_block_hash else {
+        return Ok(());
+    };
     let base_header =
         chain_store.get_block_header(base_block_hash).map_err(|_| InvalidTxError::Expired)?;
 
@@ -72,6 +77,28 @@ pub fn check_transaction_validity_period(
 
     // Then check if there is a path between the blocks (`base` is an ancestor of `prev`)
     validity_period_validate_is_ancestor(&base_header, prev_block_header, chain_store)
+}
+
+/// Computes, for each of `transactions`, whether it is still within its validity period
+/// relative to `prev_block_header`. Transactions without `block_hash` (ECC) count as valid.
+pub fn compute_transaction_validity(
+    chain_store: &ChainStoreAdapter,
+    transaction_validity_period: BlockHeightDelta,
+    prev_block_header: &BlockHeader,
+    transactions: &[TransactionEnvelope],
+) -> Vec<bool> {
+    transactions
+        .iter()
+        .map(|tx| {
+            check_transaction_validity_period(
+                chain_store,
+                prev_block_header,
+                tx.block_hash(),
+                transaction_validity_period,
+            )
+            .is_ok()
+        })
+        .collect()
 }
 
 /// Transaction validity period check used in early prepare transactions. It's different from the
@@ -255,10 +282,8 @@ fn find_common_header(
 ) -> Option<Arc<BlockHeader>> {
     for hash in hashes {
         if let Ok(header) = chain_store.get_block_header(hash) {
-            if let Ok(header_at_height) = chain_store.get_block_header_by_height(header.height()) {
-                if header.hash() == header_at_height.hash() {
-                    return Some(header);
-                }
+            if chain_store.is_on_current_chain(&header).unwrap_or(false) {
+                return Some(header);
             }
         }
     }

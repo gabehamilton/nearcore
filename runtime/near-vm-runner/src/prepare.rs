@@ -5,7 +5,6 @@ use crate::logic::errors::PrepareError;
 use near_parameters::vm::{Config, VMKind};
 
 mod instrument_v3;
-mod prepare_v2;
 mod prepare_v3;
 
 /// Loads the given module given in `original_code`, performs some checks on it and
@@ -25,11 +24,7 @@ pub fn prepare_contract(
     kind: VMKind,
 ) -> Result<Vec<u8>, PrepareError> {
     let features = crate::features::WasmFeatures::new(config);
-    if config.reftypes_bulk_memory || config.vm_kind == VMKind::Wasmtime {
-        prepare_v3::prepare_contract(original_code, features, config, kind)
-    } else {
-        prepare_v2::prepare_contract(original_code, features, config, kind)
-    }
+    prepare_v3::prepare_contract(original_code, features, config, kind)
 }
 
 #[cfg(test)]
@@ -37,6 +32,8 @@ mod tests {
     use super::*;
     use crate::tests::{test_vm_config, with_vm_variants};
     use assert_matches::assert_matches;
+    use std::borrow::Cow;
+    use wasm_encoder::{CustomSection, Encode, Section};
 
     fn parse_and_prepare_wat(
         config: &Config,
@@ -45,6 +42,46 @@ mod tests {
     ) -> Result<Vec<u8>, PrepareError> {
         let wasm = wat::parse_str(wat).unwrap();
         prepare_contract(wasm.as_ref(), &config, vm_kind)
+    }
+
+    fn append_custom_section_padding(wasm: &mut Vec<u8>, size: usize) {
+        let section =
+            CustomSection { name: Cow::Borrowed("padding"), data: Cow::Owned(vec![0; size]) };
+        wasm.push(section.id());
+        section.encode(wasm);
+    }
+
+    #[test]
+    fn locals_limit_depends_on_contract_size() {
+        const LOCALS: usize = 100;
+
+        let mut config = test_vm_config(Some(VMKind::Wasmtime));
+        config.limit_config.max_locals_per_contract = None;
+        config.limit_config.min_contract_size_per_local = Some(2);
+
+        let compact = near_test_contracts::LargeContract {
+            functions: 1,
+            locals_per_function: LOCALS as u32,
+            ..Default::default()
+        }
+        .make();
+        assert!(compact.len() < 2 * LOCALS);
+        assert_matches!(
+            prepare_contract(&compact, &config, VMKind::Wasmtime),
+            Err(PrepareError::TooManyLocals)
+        );
+
+        let mut padded = compact;
+        append_custom_section_padding(&mut padded, 2 * LOCALS);
+        assert!(padded.len() >= 2 * LOCALS);
+        assert_matches!(prepare_contract(&padded, &config, VMKind::Wasmtime), Ok(_));
+
+        // The absolute limit continues to apply independently of contract size.
+        config.limit_config.max_locals_per_contract = Some(LOCALS as u64 - 1);
+        assert_matches!(
+            prepare_contract(&padded, &config, VMKind::Wasmtime),
+            Err(PrepareError::TooManyLocals)
+        );
     }
 
     #[test]
@@ -257,14 +294,9 @@ mod tests {
         module.finish()
     }
 
-    // Block limits are enforced during the instrumentation pass, which NearVm
-    // skips. Run for all VM kinds that go through instrumentation.
     #[test]
     fn too_many_blocks_per_function() {
         with_vm_variants(|kind| {
-            if kind == VMKind::NearVm {
-                return;
-            }
             let limit: u64 = 100;
             let mut config = test_vm_config(Some(kind));
             config.limit_config.max_blocks_per_function = Some(limit);
@@ -284,9 +316,6 @@ mod tests {
     #[test]
     fn too_many_blocks_per_contract() {
         with_vm_variants(|kind| {
-            if kind == VMKind::NearVm {
-                return;
-            }
             let limit: u64 = 50;
             let mut config = test_vm_config(Some(kind));
             config.limit_config.max_blocks_per_contract = Some(limit);
@@ -348,6 +377,25 @@ mod tests {
             assert_matches!(r, Err(PrepareError::TooManyTypes));
 
             let wasm = contract_with_n_types(limit as u32);
+            let r = prepare_contract(&wasm, &config, kind);
+            assert_matches!(r, Ok(_));
+        });
+    }
+
+    #[test]
+    fn too_many_globals() {
+        with_vm_variants(|kind| {
+            let limit: u64 = 1000;
+            let mut config = test_vm_config(Some(kind));
+            config.limit_config.max_globals_per_contract = Some(limit);
+
+            // Over the limit: rejected at prepare time.
+            let wasm = near_test_contracts::contract_with_num_globals((limit + 1) as u32);
+            let r = prepare_contract(&wasm, &config, kind);
+            assert_matches!(r, Err(PrepareError::TooManyGlobals));
+
+            // At the limit: accepted.
+            let wasm = near_test_contracts::contract_with_num_globals(limit as u32);
             let r = prepare_contract(&wasm, &config, kind);
             assert_matches!(r, Ok(_));
         });
@@ -436,22 +484,6 @@ mod tests {
                     ),
                 );
 
-                // NearVM does not have params limit, these are added for Wasmtime
-                if kind == VMKind::NearVm {
-                    match expect {
-                        Ok(_)
-                        | Err(PrepareError::TooManyParamsPerContract)
-                        | Err(PrepareError::TooManyParamsPerFunction) => {
-                            assert!(
-                                test_result.is_ok(),
-                                "got error when expecting ok, {test_result:?}, vm={kind:?}, num_params={num_params}, num_functions={num_functions}"
-                            );
-                            return;
-                        }
-                        Err(_) => { /* Handle the same as Wasmtime */ }
-                    }
-                }
-
                 if let Err(expected_err) = &expect {
                     let Err(err) = test_result else {
                         panic!(
@@ -473,14 +505,10 @@ mod tests {
     }
 
     /// Reject contracts whose static operand-stack size (bytes) in any single
-    /// function exceeds `max_operand_stack_bytes_per_function`. NearVm doesn't run
-    /// the instrumentation pass and so doesn't enforce this cap.
+    /// function exceeds `max_operand_stack_bytes_per_function`.
     #[test]
     fn operand_stack_too_large() {
         with_vm_variants(|kind| {
-            if kind == VMKind::NearVm {
-                return;
-            }
             // 16 i64 pushes leave 128 bytes on the operand stack at peak.
             // Cap of 127 should reject; cap of 128 should accept.
             let push_then_drop = "(i64.const 0) ".repeat(16) + &"(drop) ".repeat(16);

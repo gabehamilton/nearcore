@@ -1,6 +1,6 @@
-use crate::EpochManagerHandle;
+use crate::{EpochManagerHandle, EpochManagerUpdate, SampleEpoch};
 use near_chain_primitives::Error;
-use near_crypto::Signature;
+use near_crypto::{PublicKey, Signature};
 use near_primitives::block::{Block, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
@@ -15,14 +15,24 @@ use near_primitives::stateless_validation::validator_assignment::ChunkValidatorA
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
     AccountId, ApprovalStake, BlockHeight, EpochHeight, EpochId, NonZeroEpochHeight, ShardId,
-    ShardIndex, ValidatorInfoIdentifier,
+    ShardIndex, ValidatorId, ValidatorInfoIdentifier,
 };
-use near_primitives::version::ProtocolVersion;
+use near_primitives::utils::get_block_shard_id;
+use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_primitives::views::EpochValidatorInfo;
-use near_store::ShardUId;
+use near_store::adapter::StoreAdapter;
 use near_store::adapter::epoch_store::EpochStoreUpdateAdapter;
+use near_store::{DBCol, ShardUId};
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Height distance from a chunk's grandparent anchor to the chunk, absent
+/// skipped slots: a chunk anchored at block `A` is nominally at height
+/// `A.height() + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET`. The chunk-producer
+/// seeder (`EpochManager::seed_chunk_producers`) samples at this offset, and
+/// witness validation uses it as the anchor-implied minimum chunk height.
+pub const CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET: BlockHeight = 2;
 
 /// A trait that abstracts the interface of the EpochManager. The two
 /// implementations are EpochManagerHandle and KeyValueEpochManager. Strongly
@@ -45,6 +55,9 @@ pub trait EpochManagerAdapter: Send + Sync {
 
     fn get_shard_layout(&self, epoch_id: &EpochId) -> Result<ShardLayout, EpochError>;
 
+    /// Fork-order-dependent across same-parent boundary siblings (last `set_epoch_start`
+    /// wins) — do not use on consensus paths; use `get_epoch_start_height` (the `BlockInfo`
+    /// walk) instead.
     fn get_epoch_start_from_epoch_id(&self, epoch_id: &EpochId) -> Result<BlockHeight, EpochError>;
 
     /// Number of Reed-Solomon parts we split each chunk into.
@@ -82,7 +95,7 @@ pub trait EpochManagerAdapter: Send + Sync {
         Ok(self.get_epoch_config_from_protocol_version(protocol_version))
     }
 
-    /// Returns true, if given hash is in an epoch that already finished.
+    /// Returns true, if given hash is the last block of an epoch that already finished.
     /// `is_next_block_epoch_start` works even if we didn't fully process the provided block.
     /// This function works even if we garbage collected `BlockInfo` of the first block of the epoch.
     /// Thus, this function is better suited for use in garbage collection.
@@ -99,7 +112,14 @@ pub trait EpochManagerAdapter: Send + Sync {
     }
 
     /// Returns true, if the block with the given `block_hash` is the last block in its epoch.
-    fn is_next_block_epoch_start(&self, block_hash: &CryptoHash) -> Result<bool, EpochError>;
+    fn is_next_block_epoch_start(&self, block_hash: &CryptoHash) -> Result<bool, EpochError> {
+        let block_info = self.get_block_info(block_hash)?;
+        self.is_next_block_in_next_epoch(&block_info)
+    }
+
+    /// Returns true, if the block the `BlockInfo` describes is the last block in its
+    /// epoch. Reads that epoch's first `BlockInfo` and its `EpochInfo` from the store.
+    fn is_next_block_in_next_epoch(&self, block_info: &BlockInfo) -> Result<bool, EpochError>;
 
     /// Computes the `epoch_sync_data_hash` for the block built on top of `prev_hash`.
     /// It is `Some` only for the first block of an epoch. Used by the block producer,
@@ -344,6 +364,17 @@ pub trait EpochManagerAdapter: Send + Sync {
         Ok(shard_layout != prev_shard_layout)
     }
 
+    /// Whether a resharding took effect at the start of `block_hash`'s epoch:
+    /// that epoch's shard layout differs from the previous epoch's. Accepts any
+    /// block in the epoch.
+    fn is_resharding_epoch(&self, block_hash: &CryptoHash) -> Result<bool, EpochError> {
+        let block_info = self.get_block_info(block_hash)?;
+        let shard_layout = self.get_shard_layout(block_info.epoch_id())?;
+        let prev_epoch_id = self.get_prev_epoch_id_from_prev_block(block_info.prev_hash())?;
+        let prev_shard_layout = self.get_shard_layout(&prev_epoch_id)?;
+        Ok(shard_layout != prev_shard_layout)
+    }
+
     /// Get *static* shard layout for the given protocol version. If the protocol version uses
     /// dynamic resharding, there is no specific layout assigned to that version, so this method
     /// returns `None`.
@@ -462,16 +493,7 @@ pub trait EpochManagerAdapter: Send + Sync {
     ) -> Result<Vec<AccountId>, EpochError> {
         let epoch_info = self.get_epoch_info(&epoch_id)?;
         let shard_layout = self.get_shard_layout(&epoch_id)?;
-        let shard_index = shard_layout.get_shard_index(shard_id)?;
-
-        let chunk_producers_settlement = epoch_info.chunk_producers_settlement();
-        let chunk_producers = chunk_producers_settlement
-            .get(shard_index)
-            .ok_or_else(|| EpochError::ShardingError(format!("invalid shard id {shard_id}")))?;
-        Ok(chunk_producers
-            .iter()
-            .map(|index| epoch_info.validator_account_id(*index).clone())
-            .collect())
+        epoch_chunk_producers_for_shard(&epoch_info, &shard_layout, shard_id)
     }
 
     /// Returns all validators for a given epoch.
@@ -521,21 +543,94 @@ pub trait EpochManagerAdapter: Send + Sync {
         Ok(epoch_info.get_validator(validator_id))
     }
 
-    /// Hash-based chunk producer lookup. When EarlyKickout is enabled for the
-    /// block's epoch, reads from the ChunkProducers DB column and errors on
-    /// miss. Otherwise falls back to deterministic computation.
+    /// Grandparent anchor of a chunk whose parent is `prev_block_hash`:
+    /// `block_info(prev_block_hash).prev_hash()`. Returns `None` when the chunk
+    /// has no real grandparent — the parent is the genesis block, or the chunk
+    /// is a genesis chunk (`prev_block_hash == CryptoHash::default()`) — in
+    /// which case producer resolution falls back to the canonical sampler.
+    fn grandparent_anchor(
+        &self,
+        prev_block_hash: &CryptoHash,
+    ) -> Result<Option<CryptoHash>, EpochError> {
+        if prev_block_hash == &CryptoHash::default() {
+            return Ok(None);
+        }
+        let prev_block_info = self.get_block_info(prev_block_hash)?;
+        if prev_block_info.is_genesis() {
+            return Ok(None);
+        }
+        Ok(Some(*prev_block_info.prev_hash()))
+    }
+
+    /// Anchored chunk producer lookup (cross-epoch-anchor rule).
     ///
-    /// Only safe to call when `prev_block_hash` is guaranteed to have been
-    /// processed (registered with the epoch manager via `add_validator_proposals`
-    /// and written to the ChunkProducers DB column via `save_chunk_producers_for_header`).
+    /// When EarlyKickout is enabled for the chunk's epoch and `anchor` (the
+    /// chunk's grandparent block) is in the same epoch as the chunk, reads the
+    /// producer from the ChunkProducers DB column keyed by the anchor and
+    /// errors on miss. Otherwise — feature off, no anchor (low height), or the
+    /// anchor belongs to a previous epoch (first <=2 blocks of an epoch, where
+    /// the kickout blacklist is provably empty) — samples canonically from the
+    /// chunk's own epoch at `height_created`.
+    ///
+    /// Errors with `MissingBlock` when the anchor block has not been processed
+    /// (node is two or more blocks behind the chunk).
+    ///
+    /// This cross-epoch-anchor rule is the canonical statement; the kickout
+    /// aggregator (`EpochManager::anchored_chunk_producers_for_aggregator`)
+    /// mirrors it and must stay in lockstep so stats track the producers
+    /// consensus actually resolved.
     // TODO(early-kickout): once dynamic sampling ships and the DB may
     // diverge from computation (blacklisted producers excluded), consider adding
     // a lenient variant with computation fallback for non-critical paths.
-    fn get_chunk_producer_info_db(
+    fn get_chunk_producer_info_anchored(
+        &self,
+        anchor: Option<&CryptoHash>,
+        chunk_epoch_id: &EpochId,
+        height_created: BlockHeight,
+        shard_id: ShardId,
+    ) -> Result<ValidatorStake, EpochError>;
+
+    /// Anchored chunk producer lookup for the chunk built on `prev_block_hash`:
+    /// derives the chunk's epoch, height and grandparent anchor from the parent
+    /// block, then resolves via [`Self::get_chunk_producer_info_anchored`].
+    ///
+    /// Only safe to call when `prev_block_hash` has been processed (registered
+    /// with the epoch manager via `record_block_info`).
+    fn get_chunk_producer_info_from_prev_block(
         &self,
         prev_block_hash: &CryptoHash,
         shard_id: ShardId,
-    ) -> Result<ValidatorStake, EpochError>;
+    ) -> Result<ValidatorStake, EpochError> {
+        let chunk_epoch_id = self.get_epoch_id_from_prev_block(prev_block_hash)?;
+        // Read the parent `BlockInfo` once for both height and anchor (the standalone
+        // `grandparent_anchor` would re-read it); this is a hot signature-verification path.
+        let prev_block_info = self.get_block_info(prev_block_hash)?;
+        let height_created = prev_block_info.height() + 1;
+        // Mirrors `grandparent_anchor`: no real grandparent for a genesis chunk
+        // (`prev == default`) or when the parent is the genesis block.
+        let anchor = if prev_block_hash == &CryptoHash::default() || prev_block_info.is_genesis() {
+            None
+        } else {
+            Some(*prev_block_info.prev_hash())
+        };
+        self.get_chunk_producer_info_anchored(
+            anchor.as_ref(),
+            &chunk_epoch_id,
+            height_created,
+            shard_id,
+        )
+    }
+
+    /// Returns the per-shard set of chunk producers whose cumulative epoch stats are past the
+    /// early-kickout thresholds, computed from the aggregator's stats up to the anchor's
+    /// last-final block. The epoch is the anchor's own (via `get_epoch_id`), mirroring
+    /// `seed_chunk_producers`. Gated by `ProtocolFeature::EarlyKickout`: empty when the
+    /// feature is off, and empty for early-epoch anchors (the aggregator basis still sits in
+    /// the previous epoch, then the start-of-epoch grace applies).
+    fn get_chunk_producer_blacklist(
+        &self,
+        anchor_hash: &CryptoHash,
+    ) -> Result<HashMap<ShardId, HashSet<ValidatorId>>, EpochError>;
 
     /// Gets the chunk validators for a given height and shard.
     fn get_chunk_validator_assignments(
@@ -556,6 +651,63 @@ pub trait EpochManagerAdapter: Send + Sync {
             .ok_or_else(|| EpochError::NotAValidator(account_id.clone(), *epoch_id))
     }
 
+    /// Returns the public keys `account_id` may use to sign data about block
+    /// `block_hash`: its key in the block's epoch and, if it is also a validator in the next
+    /// epoch with a different key, that key too.
+    /// Fails if `account_id` isn't a validator in the block's epoch.
+    fn get_validator_signing_keys_for_block(
+        &self,
+        block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<Vec<PublicKey>, EpochError> {
+        let epoch_id = self.get_epoch_id(block_hash)?;
+        let next_epoch_id = self.get_next_epoch_id(block_hash)?;
+        self.get_validator_signing_keys(&epoch_id, &next_epoch_id, account_id)
+    }
+
+    /// Returns the public keys `account_id` may use to sign data about a block from
+    /// epoch `epoch_id`.
+    /// Fails if `account_id` isn't a validator in `epoch_id`.
+    fn get_validator_signing_keys(
+        &self,
+        epoch_id: &EpochId,
+        next_epoch_id: &EpochId,
+        account_id: &AccountId,
+    ) -> Result<Vec<PublicKey>, EpochError> {
+        let mut keys =
+            vec![self.get_validator_by_account_id(epoch_id, account_id)?.take_public_key()];
+        match self.get_validator_by_account_id(next_epoch_id, account_id) {
+            Ok(validator) => {
+                if !keys.contains(validator.public_key()) {
+                    keys.push(validator.take_public_key());
+                }
+            }
+            Err(EpochError::NotAValidator(..)) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(keys)
+    }
+
+    /// Returns the distinct keys of `account_id` in those of `epoch_ids` it is a validator in.
+    fn get_validator_keys_in_epochs(
+        &self,
+        epoch_ids: &[EpochId],
+        account_id: &AccountId,
+    ) -> Result<Vec<PublicKey>, EpochError> {
+        let mut keys = Vec::new();
+        for epoch_id in epoch_ids {
+            let validator = match self.get_validator_by_account_id(epoch_id, account_id) {
+                Ok(validator) => validator,
+                Err(EpochError::NotAValidator(..)) => continue,
+                Err(err) => return Err(err),
+            };
+            if !keys.contains(validator.public_key()) {
+                keys.push(validator.take_public_key());
+            }
+        }
+        Ok(keys)
+    }
+
     /// WARNING: this call may be expensive.
     ///
     /// This function is intended for diagnostic use in logging & rpc, don't use
@@ -565,11 +717,11 @@ pub trait EpochManagerAdapter: Send + Sync {
         epoch_identifier: ValidatorInfoIdentifier,
     ) -> Result<EpochValidatorInfo, EpochError>;
 
-    fn add_validator_proposals(
+    fn record_block_info(
         &self,
         block_info: BlockInfo,
         random_value: CryptoHash,
-    ) -> Result<EpochStoreUpdateAdapter<'static>, EpochError>;
+    ) -> Result<EpochManagerUpdate, EpochError>;
 
     /// Epoch active protocol version.
     fn get_epoch_protocol_version(
@@ -579,7 +731,6 @@ pub trait EpochManagerAdapter: Send + Sync {
         self.get_epoch_info(epoch_id).map(|info| info.protocol_version())
     }
 
-    /// Get protocol version of next epoch.
     fn get_next_epoch_protocol_version(
         &self,
         block_hash: &CryptoHash,
@@ -608,15 +759,27 @@ pub trait EpochManagerAdapter: Send + Sync {
     fn init_after_epoch_sync(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
-        prev_epoch_first_block_info: BlockInfo,
-        prev_epoch_prev_last_block_info: BlockInfo,
-        prev_epoch_last_block_info: BlockInfo,
+        prev_epoch_first_block_info: &BlockInfo,
+        prev_epoch_prev_last_block_info: &BlockInfo,
+        prev_epoch_last_block_info: &BlockInfo,
         prev_epoch_id: &EpochId,
-        prev_epoch_info: EpochInfo,
+        prev_epoch_info: &EpochInfo,
         epoch_id: &EpochId,
-        epoch_info: EpochInfo,
+        epoch_info: &EpochInfo,
         next_epoch_id: &EpochId,
-        next_epoch_info: EpochInfo,
+        next_epoch_info: &EpochInfo,
+    );
+
+    /// Seed `DBCol::ChunkProducers` for the current epoch's first block after
+    /// epoch sync, which installs that `BlockInfo` outside `record_block_info`.
+    /// Writes into `store_update` so it commits atomically with the block.
+    /// Takes `epoch_info` of the block's epoch because `init_after_epoch_sync` writes
+    /// it into the same uncommitted update, so the store can't return it yet.
+    fn seed_chunk_producers_after_epoch_sync(
+        &self,
+        store_update: &mut EpochStoreUpdateAdapter,
+        block_info: &BlockInfo,
+        epoch_info: &EpochInfo,
     ) -> Result<(), EpochError>;
 
     /// Verify validator signature for the given epoch.
@@ -851,6 +1014,24 @@ pub trait EpochManagerAdapter: Send + Sync {
     ) -> Result<Option<(ShardId, AccountId)>, EpochError>;
 }
 
+/// AccountIds of the chunk producers assigned to `shard_id` in the epoch of `epoch_info` and
+/// `shard_layout`, in the epoch's settlement order.
+pub fn epoch_chunk_producers_for_shard(
+    epoch_info: &EpochInfo,
+    shard_layout: &ShardLayout,
+    shard_id: ShardId,
+) -> Result<Vec<AccountId>, EpochError> {
+    let shard_index = shard_layout.get_shard_index(shard_id)?;
+    let chunk_producers = epoch_info
+        .chunk_producers_settlement()
+        .get(shard_index)
+        .ok_or_else(|| EpochError::ShardingError(format!("invalid shard id {shard_id}")))?;
+    Ok(chunk_producers
+        .iter()
+        .map(|index| epoch_info.validator_account_id(*index).clone())
+        .collect())
+}
+
 impl EpochManagerAdapter for EpochManagerHandle {
     fn num_total_parts(&self) -> usize {
         let epoch_manager = self.read();
@@ -889,9 +1070,9 @@ impl EpochManagerAdapter for EpochManagerHandle {
         self.read().get_shard_layout(epoch_id)
     }
 
-    fn is_next_block_epoch_start(&self, block_hash: &CryptoHash) -> Result<bool, EpochError> {
+    fn is_next_block_in_next_epoch(&self, block_info: &BlockInfo) -> Result<bool, EpochError> {
         let epoch_manager = self.read();
-        epoch_manager.is_next_block_epoch_start(block_hash)
+        epoch_manager.is_next_block_in_next_epoch(block_info)
     }
 
     fn is_produced_block_last_in_epoch(
@@ -927,7 +1108,7 @@ impl EpochManagerAdapter for EpochManagerHandle {
     }
 
     fn get_epoch_start_from_epoch_id(&self, epoch_id: &EpochId) -> Result<BlockHeight, EpochError> {
-        self.read().get_epoch_start_from_epoch_id(epoch_id)
+        self.read().store.get_epoch_start(epoch_id)
     }
 
     fn get_static_shard_layout_for_protocol_version(
@@ -977,49 +1158,79 @@ impl EpochManagerAdapter for EpochManagerHandle {
         Ok(epoch_manager.get_all_chunk_producers(epoch_id)?.to_vec())
     }
 
-    fn get_chunk_producer_info_db(
+    fn get_chunk_producer_info_anchored(
         &self,
-        prev_block_hash: &CryptoHash,
+        anchor: Option<&CryptoHash>,
+        chunk_epoch_id: &EpochId,
+        height_created: BlockHeight,
         shard_id: ShardId,
     ) -> Result<ValidatorStake, EpochError> {
-        // Check the protocol version of the block's OWN epoch (not the chunk's
-        // epoch). The DB entry was written when prev_block was processed, using
-        // the block's epoch version. At epoch boundaries the chunk's epoch may
-        // have EarlyKickout enabled while the parent block's epoch didn't.
-        // For genesis chunks (prev_block_hash = default), get_epoch_id returns
-        // the genesis epoch — the DB entry is saved during genesis init.
-        // When EarlyKickout is enabled for the block's epoch, read from the
-        // ChunkProducers DB column (strict — errors on miss).
+        // Gate on the CHUNK's epoch. At epoch boundaries where the anchor's
+        // epoch predates EarlyKickout activation, the cross-epoch arm below
+        // routes to the canonical sampler — no DB entry is needed there.
         // TODO(early-kickout): add a cache layer to avoid hitting the DB on every lookup.
         // One option is a large RocksDB memtable for this column.
-        #[cfg(feature = "nightly")]
-        {
-            use near_primitives::utils::get_block_shard_id;
-            use near_primitives::version::ProtocolFeature;
-            use near_store::DBCol;
-            use near_store::adapter::StoreAdapter;
-
-            let block_epoch_id = self.get_epoch_id(prev_block_hash)?;
-            let block_protocol_version = self.get_epoch_protocol_version(&block_epoch_id)?;
-            if ProtocolFeature::EarlyKickout.enabled(block_protocol_version) {
-                let epoch_manager = self.read();
-                let key = get_block_shard_id(prev_block_hash, shard_id);
-                return match epoch_manager
-                    .store
-                    .store_ref()
-                    .get_ser::<ValidatorStake>(DBCol::ChunkProducers, &key)
-                {
-                    Some(validator) => Ok(validator),
-                    None => Err(EpochError::ChunkProducerNotInDB(*prev_block_hash, shard_id)),
-                };
+        let chunk_protocol_version = self.get_epoch_protocol_version(chunk_epoch_id)?;
+        if ProtocolFeature::EarlyKickout.enabled(chunk_protocol_version) {
+            // `CryptoHash::default()` means no grandparent (chunk at genesis
+            // or genesis + 1).
+            if let Some(anchor) = anchor.filter(|hash| *hash != &CryptoHash::default()) {
+                // Errors with MissingBlock when the anchor is unprocessed.
+                let anchor_epoch_id = self.get_epoch_id(anchor)?;
+                if &anchor_epoch_id == chunk_epoch_id {
+                    let epoch_manager = self.read();
+                    let key = get_block_shard_id(anchor, shard_id);
+                    return match epoch_manager
+                        .store
+                        .store_ref()
+                        .get_ser::<ValidatorStake>(DBCol::ChunkProducers, &key)
+                    {
+                        Some(validator) => Ok(validator),
+                        None => Err(EpochError::ChunkProducerNotInDB(*anchor, shard_id)),
+                    };
+                }
+                // Anchor in a previous epoch: the chunk is within the first
+                // <=2 blocks of its epoch, where the kickout blacklist is
+                // provably empty — the canonical sampler is exact.
             }
         }
-        // Feature not enabled for prev_block's epoch — fall back to computation.
-        let chunk_epoch_id = self.get_epoch_id_from_prev_block(prev_block_hash)?;
-        let block_info = self.get_block_info(prev_block_hash)?;
-        let height = block_info.height() + 1;
-        let cpk = ChunkProductionKey { epoch_id: chunk_epoch_id, height_created: height, shard_id };
+        // Feature off, no anchor, or cross-epoch anchor — canonical sampling
+        // from the chunk's own epoch.
+        let cpk = ChunkProductionKey { epoch_id: *chunk_epoch_id, height_created, shard_id };
         self.get_chunk_producer_info(&cpk)
+    }
+
+    fn get_chunk_producer_blacklist(
+        &self,
+        anchor_hash: &CryptoHash,
+    ) -> Result<HashMap<ShardId, HashSet<ValidatorId>>, EpochError> {
+        // The anchor's own epoch, matching the seeder's gate and sample epoch.
+        let epoch_id = self.get_epoch_id(anchor_hash)?;
+        let protocol_version = self.get_epoch_protocol_version(&epoch_id)?;
+        if !ProtocolFeature::EarlyKickout.enabled(protocol_version) {
+            return Ok(HashMap::new());
+        }
+        // Same basis as `seed_chunk_producers`, via the shared helper, so this live read
+        // agrees with the stored row. Read-guard methods directly; adapter methods would
+        // re-take `self.read()` and deadlock.
+        let epoch_manager = self.read();
+        let anchor_info = epoch_manager.get_block_info(anchor_hash)?;
+        let final_block_hash = *anchor_info.last_final_block_hash();
+        if final_block_hash == CryptoHash::default() {
+            return Ok(HashMap::new());
+        }
+        let final_block_height = anchor_info.last_finalized_height();
+        let epoch_info = epoch_manager.get_epoch_info(&epoch_id)?;
+        let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
+        let epoch = SampleEpoch {
+            epoch_id: &epoch_id,
+            epoch_info: epoch_info.as_ref(),
+            shard_layout: &shard_layout,
+        };
+        Ok(epoch_manager
+            .chunk_producer_blacklist_at_anchor(&final_block_hash, final_block_height, &epoch)?
+            .blacklist
+            .clone())
     }
 
     fn get_chunk_validator_assignments(
@@ -1042,28 +1253,28 @@ impl EpochManagerAdapter for EpochManagerHandle {
         epoch_manager.get_validator_info(epoch_id)
     }
 
-    fn add_validator_proposals(
+    fn record_block_info(
         &self,
         block_info: BlockInfo,
         random_value: CryptoHash,
-    ) -> Result<EpochStoreUpdateAdapter<'static>, EpochError> {
+    ) -> Result<EpochManagerUpdate, EpochError> {
         let mut epoch_manager = self.write();
-        epoch_manager.add_validator_proposals(block_info, random_value)
+        epoch_manager.record_block_info(block_info, random_value.0)
     }
 
     fn init_after_epoch_sync(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
-        prev_epoch_first_block_info: BlockInfo,
-        prev_epoch_prev_last_block_info: BlockInfo,
-        prev_epoch_last_block_info: BlockInfo,
+        prev_epoch_first_block_info: &BlockInfo,
+        prev_epoch_prev_last_block_info: &BlockInfo,
+        prev_epoch_last_block_info: &BlockInfo,
         prev_epoch_id: &EpochId,
-        prev_epoch_info: EpochInfo,
+        prev_epoch_info: &EpochInfo,
         epoch_id: &EpochId,
-        epoch_info: EpochInfo,
+        epoch_info: &EpochInfo,
         next_epoch_id: &EpochId,
-        next_epoch_info: EpochInfo,
-    ) -> Result<(), EpochError> {
+        next_epoch_info: &EpochInfo,
+    ) {
         let mut epoch_manager = self.write();
         epoch_manager.init_after_epoch_sync(
             store_update,
@@ -1076,7 +1287,16 @@ impl EpochManagerAdapter for EpochManagerHandle {
             epoch_info,
             next_epoch_id,
             next_epoch_info,
-        )
+        );
+    }
+
+    fn seed_chunk_producers_after_epoch_sync(
+        &self,
+        store_update: &mut EpochStoreUpdateAdapter,
+        block_info: &BlockInfo,
+        epoch_info: &EpochInfo,
+    ) -> Result<(), EpochError> {
+        self.read().seed_chunk_producers_for_first_block(store_update, block_info, epoch_info)
     }
 
     fn get_shard_layout_history(

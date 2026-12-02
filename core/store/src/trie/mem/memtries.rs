@@ -226,7 +226,7 @@ impl MemTries {
     }
 
     /// Returns an iterator over the memtrie for the given trie root.
-    pub fn get_iter<'a>(&'a self, trie: &'a Trie) -> Result<STMemTrieIterator<'a>, StorageError> {
+    pub fn get_iter<'a>(&'a self, trie: &'a Trie) -> STMemTrieIterator<'a> {
         let iter_storage = MemTrieIteratorInner::new(self, trie);
         STMemTrieIterator::new(iter_storage, None)
     }
@@ -252,11 +252,6 @@ impl MemTries {
             heights: self.heights,
             snapshot_root: self.snapshot_root,
         }
-    }
-
-    /// Returns whether the given state root exists in this memtrie.
-    pub fn contains_root(&self, root: &StateRoot) -> bool {
-        self.roots.contains_key(root)
     }
 
     #[cfg(test)]

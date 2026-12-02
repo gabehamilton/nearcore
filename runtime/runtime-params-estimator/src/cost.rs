@@ -238,6 +238,15 @@ pub enum Cost {
     ActionDeterministicStateInitPerEntrySendNotSir,
     ActionDeterministicStateInitPerEntrySendSir,
     ActionDeterministicStateInitPerEntryExec,
+    // Universal account state init
+    ActionUniversalStateInitPerByte,
+    ActionUniversalStateInitPerByteSendNotSir,
+    ActionUniversalStateInitPerByteSendSir,
+    ActionUniversalStateInitPerByteExec,
+    ActionUniversalStateInitPerEntry,
+    ActionUniversalStateInitPerEntrySendNotSir,
+    ActionUniversalStateInitPerEntrySendSir,
+    ActionUniversalStateInitPerEntryExec,
 
     /// Estimates `wasm_config.ext_costs.base` which is intended to be charged
     /// once on every host function call. However, this is currently
@@ -426,6 +435,30 @@ pub enum Cost {
     /// Estimates `keccak512_byte`, the cost charged per input byte in calls to the
     /// keccak512-hash host function.
     Keccak512Byte,
+    /// Estimates `universal_state_init_to_account_id_base`, the cost charged once per
+    /// call to the universal-account-id derivation host function.
+    UniversalStateInitToAccountIdBase,
+    /// Estimates `universal_state_init_to_account_id_byte`, the cost charged per state
+    /// init byte in calls to the universal-account-id derivation host function.
+    UniversalStateInitToAccountIdByte,
+    /// Estimates `sha3_256_base`, the cost charged once per call to the
+    /// sha3-256-hash host function.
+    Sha3256Base,
+    /// Estimates `sha3_256_byte`, the cost charged per input byte in calls to the
+    /// sha3-256-hash host function.
+    Sha3256Byte,
+    /// Estimates `sha3_384_base`, the cost charged once per call to the
+    /// sha3-384-hash host function.
+    Sha3384Base,
+    /// Estimates `sha3_384_byte`, the cost charged per input byte in calls to the
+    /// sha3-384-hash host function.
+    Sha3384Byte,
+    /// Estimates `sha3_512_base`, the cost charged once per call to the
+    /// sha3-512-hash host function.
+    Sha3512Base,
+    /// Estimates `sha3_512_byte`, the cost charged per input byte in calls to the
+    /// sha3-512-hash host function.
+    Sha3512Byte,
     /// Estimates `ripemd160_base`, the cost charged once per call to the
     /// ripemd160-hash host function.
     Ripemd160Base,
@@ -484,23 +517,36 @@ pub enum Cost {
     /// the cost estimated for the base and divide the remainder by the total
     /// bytes of the message.
     P256VerifyByte,
+    /// Estimates `ml_dsa_verify_base`, which covers the base cost of the host
+    /// function `ml_dsa_verify` to verify an ML-DSA-65 (FIPS 204) signature.
+    ///
+    /// Estimation: Use a fixed signature embedded in the test contract and
+    /// verify it `N` times in a loop and divide by `N`.
+    MlDsaVerifyBase,
+    /// Estimates `ml_dsa_verify_byte`, the cost charged per input byte in calls
+    /// to the ml_dsa_verify host function.
+    ///
+    /// Estimation: Verify a signature for a large message many times, subtract
+    /// the cost estimated for the base and divide the remainder by the total
+    /// bytes of the message.
+    MlDsaVerifyByte,
     // `storage_write` records a single key-value pair, initially in the
     // prospective changes in-memory hash map, and then once a full block has
     // been processed, in the on-disk trie. If there was already a value
     // stored, it is overwritten and the old value is returned to the caller.
-    /// Estimates `ExtCost::storage_write_base` which is charged once per call
+    /// Estimates `ExtCosts::storage_write_base` which is charged once per call
     /// to `storage_write`.
     ///
     /// Estimation: Contract call that writes N small values and divide the
     /// cost by N.
     StorageWriteBase,
-    /// Estimates `ExtCost::storage_write_key_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_write_key_byte` which is charged for each
     /// byte in keys of `storage_write` calls.
     ///
     /// Estimation: Contract call that writes N small values with a big key
     /// (10kiB) and divide the cost by total number of key bytes.
     StorageWriteKeyByte,
-    /// Estimates `ExtCost::storage_write_value_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_write_value_byte` which is charged for each
     /// byte in values of `storage_write` calls.
     ///
     /// Estimation: Contract call that writes N big values (10kiB) and divide
@@ -513,21 +559,21 @@ pub enum Cost {
     /// contain big values (10kiB).
     StorageWriteEvictedByte,
 
-    // `read_storage` reads a single value from either prospective changes if
+    // `storage_read` reads a single value from either prospective changes if
     // present or from the on-disk trie otherwise.
-    /// Estimates `ExtCost::storage_read_base` which is charged once per call
+    /// Estimates `ExtCosts::storage_read_base` which is charged once per call
     /// to `storage_read`.
     ///
     /// Estimation: Contract call that reads N small values and divide the cost
     /// by N.
     StorageReadBase,
-    /// Estimates `ExtCost::storage_read_key_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_read_key_byte` which is charged for each
     /// byte in keys of `storage_read` calls.
     ///
     /// Estimation: Contract call that reads N small values with a big key
     /// (10kiB) and divide the cost by total number of key bytes.
     StorageReadKeyByte,
-    /// Estimates `ExtCost::storage_read_value_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_read_value_byte` which is charged for each
     /// byte in values of `storage_read` calls.
     ///
     /// Estimation: Contract call that reads N big values (10kiB) and divide
@@ -536,19 +582,19 @@ pub enum Cost {
 
     // `storage_remove` adds a deletion transaction to the prospective changes,
     // which is applied at the end of the block.
-    /// Estimates `ExtCost::storage_remove_base` which is charged once per call
+    /// Estimates `ExtCosts::storage_remove_base` which is charged once per call
     /// to `storage_remove`.
     ///
     /// Estimation: Contract call that removes N small values and divide the
     /// cost by N.
     StorageRemoveBase,
-    /// Estimates `ExtCost::storage_remove_key_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_remove_key_byte` which is charged for each
     /// byte in keys of `storage_remove` calls.
     ///
     /// Estimation: Contract call that removes N small values with a big key
     /// (10kiB) and divide the cost by total number of key bytes.
     StorageRemoveKeyByte,
-    /// Estimates `ExtCost::storage_remove_value_byte` which is charged for
+    /// Estimates `ExtCosts::storage_remove_value_byte` which is charged for
     /// each byte in values of `storage_remove` calls.
     ///
     /// Estimation: Contract call that removes N big values (10kiB) and divide
@@ -558,13 +604,13 @@ pub enum Cost {
     // `storage_has_key` checks if the key currently has an associated value.
     // First, checked in the prospective changes, if nothing found, also in
     // on-disk trie.
-    /// Estimates `ExtCost::storage_has_key_base` which is charged once per
+    /// Estimates `ExtCosts::storage_has_key_base` which is charged once per
     /// call to `storage_has_key`.
     ///
     /// Estimation: Contract call that removes N small values with small keys
     /// and divide the cost by N.
     StorageHasKeyBase,
-    /// Estimates `ExtCost::storage_has_key_byte` which is charged for each
+    /// Estimates `ExtCosts::storage_has_key_byte` which is charged for each
     /// byte in calls to `storage_has_key`.
     ///
     /// Estimation: Contract call that removes N small values with big keys

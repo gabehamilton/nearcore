@@ -10,7 +10,7 @@ use near_chain::{Block, Chain, ChainStoreAccess, near_chain_primitives};
 use near_client_primitives::debug::{
     ApprovalAtHeightStatus, BlockProduction, ChunkCollection, DebugBlockStatusData,
     DebugBlockStatusQuery, DebugBlocksStartingMode, DebugStatus, DebugStatusResponse,
-    MissedHeightInfo, ProductionAtHeight, ValidatorStatus,
+    MissedHeightInfo, ProductionAtHeight, ShardSizeAndParts, ValidatorStatus,
 };
 use near_client_primitives::debug::{DebugBlockStatus, DebugChunkStatus};
 use near_client_primitives::types::Error;
@@ -34,10 +34,7 @@ use near_primitives::views::{
     AccountDataView, KnownProducerView, NetworkInfoView, PeerInfoView, Tier1ProxyView,
 };
 use near_primitives::{
-    hash::CryptoHash,
-    state_sync::{ShardStateSyncResponseHeader, StateHeaderKey},
-    types::EpochId,
-    views::ValidatorInfo,
+    hash::CryptoHash, state_sync::StateHeaderKey, types::EpochId, views::ValidatorInfo,
 };
 use near_store::DBCol;
 use near_store::adapter::chain_store::ChainStoreAdapter;
@@ -110,7 +107,6 @@ impl BlockProductionTracker {
         }
     }
 
-    /// Record block production info
     pub(crate) fn record_block_production(
         &mut self,
         height: BlockHeight,
@@ -236,9 +232,9 @@ fn find_first_height_to_fetch(
     }
 
     let min_height_to_search = max(
-        height_to_fetch as i64 - DEBUG_MAX_BLOCKS_TO_SEARCH as i64,
-        chain_store.get_genesis_height() as i64,
-    ) as u64;
+        height_to_fetch.saturating_sub(DEBUG_MAX_BLOCKS_TO_SEARCH),
+        chain_store.get_genesis_height(),
+    );
     while height_to_fetch > min_height_to_search {
         let block_hashes = get_block_hashes_to_fetch(chain_store, height_to_fetch, final_height);
         if block_hashes.is_empty() {
@@ -357,67 +353,48 @@ impl ClientActor {
 
         let sync_hash =
             self.client.chain.get_sync_hash(epoch_start_block_header.hash()).ok().flatten();
-        let hash_to_compute_shard_sizes = match &sync_hash {
-            Some(sync_hash) => sync_hash,
-            None => epoch_start_block_header.hash(),
-        };
+        let hash_to_compute_shard_sizes =
+            sync_hash.as_ref().unwrap_or_else(|| epoch_start_block_header.hash());
+        let block = self.client.chain.get_block(hash_to_compute_shard_sizes).ok();
 
-        let shards_size_and_parts: Vec<(u64, u64)> =
-            if let Ok(block) = self.client.chain.get_block(hash_to_compute_shard_sizes) {
-                block
-                    .chunks()
-                    .iter()
-                    .enumerate()
-                    .map(|(shard_index, chunk)| {
+        let shards_size_and_parts = shard_layout
+            .shard_infos()
+            .map(|shard_info| {
+                let state_header_exists = borsh::to_vec(&StateHeaderKey(
+                    shard_info.shard_id(),
+                    *epoch_start_block_header.hash(),
+                ))
+                .is_ok_and(|key| {
+                    self.client.chain.chain_store().store().get(DBCol::StateHeaders, &key).is_some()
+                });
+
+                let shard_size = block.as_ref().and_then(|block| {
+                    let prev_state_root = block
+                        .chunks()
+                        .get(shard_info.shard_index())
                         // TODO(spice): chunks in spice no longer contain prev state root.
-                        if chunk.is_spice_chunk() {
-                            return (0, 0);
-                        }
-                        let shard_id = shard_layout.get_shard_id(shard_index).unwrap();
-                        let state_root_node = self.client.runtime_adapter.get_state_root_node(
-                            shard_id,
-                            epoch_start_block_header.hash(),
-                            &chunk.prev_state_root(),
-                        );
-                        if let Ok(state_root_node) = state_root_node {
-                            (
-                                state_root_node.memory_usage,
-                                get_num_state_parts(state_root_node.memory_usage),
-                            )
-                        } else {
-                            (0, 0)
-                        }
-                    })
-                    .collect()
-            } else {
-                epoch_start_block_header.chunk_mask().iter().map(|_| (0, 0)).collect()
-            };
+                        .filter(|chunk| !chunk.is_spice_chunk())
+                        .map(|chunk| chunk.prev_state_root())?;
 
-        let state_header_exists: Vec<bool> = shard_layout
-            .shard_ids()
-            .map(|shard_id| {
-                let key =
-                    borsh::to_vec(&StateHeaderKey(shard_id, *epoch_start_block_header.hash()));
-                match key {
-                    Ok(key) => {
-                        matches!(
-                            self.client
-                                .chain
-                                .chain_store()
-                                .store()
-                                .get_ser::<ShardStateSyncResponseHeader>(DBCol::StateHeaders, &key),
-                            Some(_)
+                    self.client
+                        .runtime_adapter
+                        .get_state_root_node(
+                            shard_info.shard_id(),
+                            epoch_start_block_header.hash(),
+                            &prev_state_root,
                         )
-                    }
-                    Err(_) => false,
+                        .ok()
+                        .map(|state_root_node| state_root_node.memory_usage)
+                });
+
+                ShardSizeAndParts {
+                    shard_id: shard_info.shard_id(),
+                    shard_index: shard_info.shard_index(),
+                    shard_size,
+                    state_parts_count: shard_size.map(get_num_state_parts),
+                    state_header_exists,
                 }
             })
-            .collect();
-
-        let shards_size_and_parts = shards_size_and_parts
-            .iter()
-            .zip(state_header_exists.iter())
-            .map(|((a, b), c)| (*a, *b, *c))
             .collect();
 
         // `get_validator_info` is expensive (it can traverse the whole epoch via the
@@ -560,13 +537,12 @@ impl ClientActor {
         let initial_gas_price = self.client.chain.genesis_block().header().next_gas_price();
 
         let chain_store = self.client.chain.chain_store();
-        let mut height_to_fetch = starting_height.unwrap_or(header_head.height);
+        let mut height_to_fetch =
+            min(starting_height.unwrap_or(header_head.height), header_head.height);
         height_to_fetch =
             find_first_height_to_fetch(chain_store, height_to_fetch, mode, final_head.height)?;
-        let min_height_to_fetch = max(
-            height_to_fetch as i64 - num_blocks as i64,
-            chain_store.get_genesis_height() as i64,
-        ) as u64;
+        let min_height_to_fetch =
+            max(height_to_fetch.saturating_sub(num_blocks), chain_store.get_genesis_height());
 
         let mut block_hashes_to_force_fetch = HashSet::new();
         while height_to_fetch > min_height_to_fetch || !block_hashes_to_force_fetch.is_empty() {
@@ -600,7 +576,7 @@ impl ClientActor {
                     self.client.chain.get_block_header(&block_hash)?
                 };
                 let block = if block_hash == CryptoHash::default() {
-                    Some(self.client.chain.genesis_block().clone())
+                    Some(self.client.chain.genesis_block())
                 } else {
                     self.client.chain.get_block(&block_hash).ok()
                 };
@@ -984,7 +960,7 @@ pub(crate) fn new_network_info_view(chain: &Chain, network_info: &NetworkInfo) -
                     })
                     .collect(),
                 account_key: d.account_key.clone(),
-                timestamp: d.timestamp,
+                timestamp: d.timestamp_utc(),
             })
             .collect(),
         tier1_connections: network_info

@@ -1,3 +1,5 @@
+use itertools::Itertools;
+use near_epoch_manager::EpochManagerAdapter;
 use near_o11y::metrics::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec,
     IntGauge, IntGaugeVec, exponential_buckets, fine_grained_time_buckets, linear_buckets,
@@ -5,6 +7,7 @@ use near_o11y::metrics::{
     try_create_histogram, try_create_histogram_vec, try_create_int_counter,
     try_create_int_counter_vec, try_create_int_gauge, try_create_int_gauge_vec,
 };
+use near_primitives::types::{EpochId, ShardId};
 use near_store::db::metadata::DB_VERSION;
 use std::sync::LazyLock;
 
@@ -582,11 +585,28 @@ pub(crate) static STATE_SYNC_DOWNLOAD_RESULT: LazyLock<IntCounterVec> = LazyLock
     .unwrap()
 });
 
+/// Renders `shard_id` as a metric label, bucketing anything outside `epoch_id`'s shard
+/// layout as [`UNKNOWN_SHARD_LABEL`].
+pub(crate) fn shard_id_metric_label(
+    epoch_manager: &dyn EpochManagerAdapter,
+    epoch_id: &EpochId,
+    shard_id: ShardId,
+) -> String {
+    match epoch_manager.get_shard_layout(epoch_id) {
+        Ok(layout) if layout.shard_ids().contains(&shard_id) => shard_id.to_string(),
+        _ => UNKNOWN_SHARD_LABEL.to_string(),
+    }
+}
+
+/// Label used for a `shard_id` that we have not confirmed belongs to the current shard
+/// layout, or that arrived on a message we never asked for.
+pub(crate) const UNKNOWN_SHARD_LABEL: &str = "unknown";
+
 pub(crate) static STATE_SYNC_PEER_MSGS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_state_sync_peer_msgs",
         "Count of number of state sync peer messages by state type (header, part),
-               and message content (will_respond, busy, error, state)",
+               and message content (will_respond, busy, error, state, not_sent)",
         &["shard_id", "type", "content"],
     )
     .unwrap()
@@ -789,6 +809,30 @@ pub(crate) static PARTIAL_WITNESS_CACHE_SIZE: LazyLock<GaugeVec> = LazyLock::new
     .unwrap()
 });
 
+pub(crate) static PARTIAL_WITNESS_PART_MESSAGES_EMITTED_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_partial_witness_part_messages_emitted_total",
+            "Partial state witness part-messages emitted to chunk validators, \
+             labeled by wire version. Increments once per (chunk_validator, part).",
+            &["shard_id", "version"],
+        )
+        .unwrap()
+    });
+
+pub(crate) static PARTIAL_WITNESS_PART_MESSAGES_RECEIVED_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_partial_witness_part_messages_received_total",
+            "Partial state witness part-messages received from chunk producers, \
+             labeled by wire version. Increments once per part-message. The shard_id \
+             label is peer-supplied and counted before validation, so shards outside \
+             the epoch's layout are bucketed as \"unknown\" to bound cardinality.",
+            &["shard_id", "version"],
+        )
+        .unwrap()
+    });
+
 pub(crate) static RECEIVE_WITNESS_ACCESSED_CONTRACT_CODES_TIME: LazyLock<HistogramVec> =
     LazyLock::new(|| {
         try_create_histogram_vec(
@@ -848,14 +892,6 @@ pub(crate) static COLD_STORE_COPY_RESULT: LazyLock<IntCounterVec> = LazyLock::ne
     .unwrap()
 });
 
-pub(crate) static SPICE_CERTIFICATION_LAG: LazyLock<IntGauge> = LazyLock::new(|| {
-    try_create_int_gauge(
-        "near_spice_certification_lag",
-        "Number of blocks between target height and certification height",
-    )
-    .unwrap()
-});
-
 pub(crate) static SPICE_BLOCK_PRODUCTION_DELAY_MS: LazyLock<IntGauge> = LazyLock::new(|| {
     try_create_int_gauge(
         "near_spice_block_production_delay_ms",
@@ -873,3 +909,12 @@ pub static SPICE_INVALID_CHUNK_REPLACED_WITH_EMPTY_TOTAL: LazyLock<IntCounterVec
         )
         .unwrap()
     });
+
+pub static SPICE_MALFORMED_DATA_REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_malformed_data_requests_total",
+        "Number of spice data requests rejected as malformed, by reason",
+        &["reason"],
+    )
+    .unwrap()
+});

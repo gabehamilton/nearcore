@@ -381,17 +381,11 @@ impl Chain {
 
     /// Check for orphans that are ready to be processed or request missing chunks, process these blocks.
     /// `prev_hash`: hash of the block that is just accepted
-    /// `block_accepted`: callback to be called when an orphan is accepted
-    /// `block_misses_chunks`: callback to be called when an orphan is added to the pool of blocks
-    ///                        that have missing chunks
-    /// `orphan_misses_chunks`: callback to be called when it is ready to request missing chunks for
-    ///                         an orphan
-    /// `on_challenge`: callback to be called when an orphan should be challenged
     pub fn check_orphans(
         &mut self,
         prev_hash: CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         let _span = debug_span!(
             target: "chain",
@@ -451,6 +445,12 @@ impl Chain {
     #[inline]
     pub fn is_orphan(&self, hash: &CryptoHash) -> bool {
         self.orphans.contains(hash)
+    }
+
+    /// Returns the block currently held in the orphan pool under `hash`, if any.
+    #[inline]
+    pub fn get_orphan(&self, hash: &CryptoHash) -> Option<Arc<Block>> {
+        self.orphans.get(hash).map(|orphan| Arc::clone(orphan.block.get_inner()))
     }
 }
 

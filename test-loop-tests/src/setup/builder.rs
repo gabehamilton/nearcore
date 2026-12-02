@@ -4,8 +4,7 @@ use super::rpc::{FaultyRpcTransport, RpcFaultHandle};
 use super::setup::setup_client;
 use super::state::{NodeExecutionData, NodeSetupState, SharedState};
 use crate::utils::account::{
-    archival_account_id, create_validators_spec, validators_spec_clients,
-    validators_spec_clients_with_rpc,
+    archival_account_id, create_validators_spec, rpc_account_id, validators_spec_clients,
 };
 use itertools::Itertools;
 use near_async::test_loop::TestLoopV2;
@@ -14,10 +13,8 @@ use near_chain_configs::test_genesis::{
     TestEpochConfigBuilder, TestGenesisBuilder, ValidatorsSpec,
 };
 use near_chain_configs::test_utils::TestClientConfigParams;
-use near_chain_configs::{
-    ClientConfig, DumpConfig, ExternalStorageConfig, ExternalStorageLocation, Genesis,
-    StateSyncConfig, SyncConfig, TrackedShardsConfig,
-};
+use near_chain_configs::{ClientConfig, DumpConfig, Genesis, SyncConfig, TrackedShardsConfig};
+use near_jsonrpc::RpcConfig;
 use near_jsonrpc::client::{JsonRpcClient, RpcTransport};
 use near_jsonrpc::sharded_rpc::ShardedRpcNode;
 use near_parameters::RuntimeConfigStore;
@@ -45,6 +42,7 @@ pub(crate) struct TestLoopBuilder {
     test_loop: TestLoopV2,
     setup_config: SetupConfig,
     epoch_config_store: Option<EpochConfigStore>,
+    shuffle_shard_assignment_for_chunk_producers: bool,
     /// Overrides the directory used for test loop shared data; rather than
     /// constructing fresh new tempdir, use the provided one (to test with
     /// existing data from a previous test loop run).
@@ -61,6 +59,13 @@ pub(crate) struct TestLoopBuilder {
     track_all_shards: bool,
     /// Whether to load mem tries for the tracked shards.
     load_memtries_for_tracked_shards: bool,
+    /// Whether to give every node a no-op compiled contract cache, forcing
+    /// validators to request contract code rather than reuse a precompiled copy.
+    disable_compiled_contract_cache: bool,
+    /// Whether to add a non-validator RPC node (tracks all shards). Honored by both the auto and
+    /// manual setup APIs.
+    enable_rpc: bool,
+    rpc_config: RpcConfig,
     /// Upgrade schedule which determines when the clients start voting for new protocol versions.
     /// If not explicitly set, the chain_id from genesis determines the schedule.
     upgrade_schedule: Option<ProtocolUpgradeVotingSchedule>,
@@ -89,6 +94,7 @@ impl TestLoopBuilder {
             test_loop: TestLoopV2::new(),
             setup_config: SetupConfig::Undecided,
             epoch_config_store: None,
+            shuffle_shard_assignment_for_chunk_producers: false,
             test_loop_data_dir: tempfile::tempdir().unwrap(),
             gc_num_epochs_to_keep: None,
             runtime_config_store: None,
@@ -96,6 +102,9 @@ impl TestLoopBuilder {
             warmup_mode: WarmupMode::Auto,
             track_all_shards: false,
             load_memtries_for_tracked_shards: true,
+            disable_compiled_contract_cache: false,
+            enable_rpc: false,
+            rpc_config: RpcConfig::default(),
             upgrade_schedule: None,
             rpc_pool: None,
             bucket_config: BucketConfig::canonical(),
@@ -175,9 +184,8 @@ impl TestLoopBuilder {
     }
 
     pub(crate) fn enable_rpc(mut self) -> Self {
-        let auto = self.setup_config.ensure_auto();
-        assert!(!auto.enable_rpc, "enable_rpc is already set");
-        auto.enable_rpc = true;
+        assert!(!self.enable_rpc, "enable_rpc is already set");
+        self.enable_rpc = true;
         self
     }
 
@@ -265,6 +273,16 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn gas_price_adjustment_rate(mut self, gas_price_adjustment_rate: Rational32) -> Self {
+        let auto = self.setup_config.ensure_auto();
+        assert!(
+            auto.gas_price_adjustment_rate.is_none(),
+            "gas_price_adjustment_rate is already set"
+        );
+        auto.gas_price_adjustment_rate = Some(gas_price_adjustment_rate);
+        self
+    }
+
     pub fn add_user_account(mut self, account_id: &AccountId, initial_balance: Balance) -> Self {
         let auto = self.setup_config.ensure_auto();
         auto.user_accounts.push((account_id.clone(), initial_balance));
@@ -300,7 +318,6 @@ impl TestLoopBuilder {
         self
     }
 
-    /// Adds a non-validator client node.
     pub fn add_non_validator_client(mut self, account_id: &AccountId) -> Self {
         let auto = self.setup_config.ensure_auto();
         auto.non_validator_clients.push(account_id.clone());
@@ -336,8 +353,8 @@ impl TestLoopBuilder {
         self
     }
 
-    pub(crate) fn epoch_config_store_from_genesis(self) -> Self {
-        // noop, this is a default behavior now, to be removed
+    pub(crate) fn shuffle_shard_assignment_for_chunk_producers(mut self, shuffle: bool) -> Self {
+        self.shuffle_shard_assignment_for_chunk_producers = shuffle;
         self
     }
 
@@ -366,6 +383,11 @@ impl TestLoopBuilder {
         let handle = Arc::new(parking_lot::RwLock::new(None));
         self.rpc_pool_fault_handles.insert(account, handle.clone());
         handle
+    }
+
+    pub(crate) fn rpc_config(mut self, config: RpcConfig) -> Self {
+        self.rpc_config = config;
+        self
     }
 
     /// Custom function to change the configs before constructing each client.
@@ -406,6 +428,11 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn disable_compiled_contract_cache(mut self) -> Self {
+        self.disable_compiled_contract_cache = true;
+        self
+    }
+
     pub fn protocol_upgrade_schedule(mut self, schedule: ProtocolUpgradeVotingSchedule) -> Self {
         self.upgrade_schedule = Some(schedule);
         self
@@ -427,14 +454,33 @@ impl TestLoopBuilder {
 
     fn resolve_setup_config(&mut self) -> (Genesis, Vec<ClientSpec>) {
         let setup_config = std::mem::replace(&mut self.setup_config, SetupConfig::Undecided);
-        setup_config.resolve()
+        let (genesis, mut clients) = setup_config.resolve();
+        if self.enable_rpc {
+            let account_id = rpc_account_id();
+            assert!(
+                !clients.iter().any(|client| client.account_id == account_id),
+                "enable_rpc but rpc client already present",
+            );
+            clients.push(ClientSpec { account_id, client_type: ClientType::Regular });
+        }
+        (genesis, clients)
     }
 
     fn ensure_epoch_config_store(&mut self, genesis: &Genesis) {
-        if self.epoch_config_store.is_none() {
-            self.epoch_config_store =
-                Some(TestEpochConfigBuilder::build_store_from_genesis(genesis));
+        if self.epoch_config_store.is_some() {
+            assert!(
+                !self.shuffle_shard_assignment_for_chunk_producers,
+                "shuffle_shard_assignment_for_chunk_producers cannot be used with epoch_config_store"
+            );
+            return;
         }
+        self.epoch_config_store = Some(
+            TestEpochConfigBuilder::from_genesis(genesis)
+                .shuffle_shard_assignment_for_chunk_producers(
+                    self.shuffle_shard_assignment_for_chunk_producers,
+                )
+                .build_store_for_genesis_protocol_version(),
+        );
     }
 
     fn build_impl(mut self, genesis: Genesis, clients: Vec<ClientSpec>) -> TestLoopEnv {
@@ -524,6 +570,7 @@ impl TestLoopBuilder {
             .unwrap_or_else(|| get_protocol_upgrade_schedule(&genesis.config.chain_id));
         let shared_state = SharedState {
             genesis,
+            rpc_config: self.rpc_config,
             tempdir: self.test_loop_data_dir,
             epoch_config_store: self.epoch_config_store.unwrap(),
             runtime_config_store: self.runtime_config_store,
@@ -532,10 +579,12 @@ impl TestLoopBuilder {
             chunks_storage: Default::default(),
             drop_conditions: Default::default(),
             load_memtries_for_tracked_shards: self.load_memtries_for_tracked_shards,
+            disable_compiled_contract_cache: self.disable_compiled_contract_cache,
             warmup_pending,
             bucket_config: self.bucket_config.clone(),
             task_delay_fn: self.task_delay_fn.clone(),
             spice_endorsement_delay: Arc::new(Mutex::new(Default::default())),
+            spice_partial_data_faults: Default::default(),
         };
         (self.test_loop, shared_state)
     }
@@ -653,15 +702,12 @@ impl<'a> NodeStateBuilder<'a> {
         });
         client_config.epoch_length = self.genesis.config.epoch_length;
         client_config.max_block_wait_delay.update(Duration::seconds(6));
-        client_config.state_sync_external_timeout = Duration::milliseconds(100);
+        client_config.block_request_timeout = Duration::milliseconds(100);
         client_config.state_sync_p2p_timeout = Duration::milliseconds(100);
         client_config.state_sync_retry_backoff = Duration::milliseconds(100);
-        client_config.state_sync_external_backoff = Duration::milliseconds(100);
 
         if !archive {
-            // Testloop does not handle decentralized state sync network messages.
-            // Instead, parts are dumped into a tempdir that mocks a centralized state sync bucket.
-            client_config.state_sync = default_testloop_state_sync_config(&self.tempdir_path);
+            client_config.state_sync.sync = SyncConfig::Peers;
         }
 
         if let Some(config_modifier) = &self.config_modifier {
@@ -705,7 +751,6 @@ enum SetupConfig {
 /// Data for auto-derived setup (new API).
 struct AutoSetupConfig {
     validators_spec: Option<ValidatorsSpec>,
-    enable_rpc: bool,
     archival_node: Option<ArchivalKind>,
     shard_layout: Option<ShardLayout>,
     user_accounts: Vec<(AccountId, Balance)>,
@@ -718,6 +763,7 @@ struct AutoSetupConfig {
     max_inflation_rate: Option<Rational32>,
     minimum_stake_ratio: Option<Rational32>,
     gas_prices: Option<(Balance, Balance)>,
+    gas_price_adjustment_rate: Option<Rational32>,
 }
 
 impl SetupConfig {
@@ -768,7 +814,6 @@ impl AutoSetupConfig {
     fn new() -> Self {
         Self {
             validators_spec: None,
-            enable_rpc: false,
             archival_node: None,
             shard_layout: None,
             user_accounts: vec![],
@@ -781,6 +826,7 @@ impl AutoSetupConfig {
             max_inflation_rate: None,
             minimum_stake_ratio: None,
             gas_prices: None,
+            gas_price_adjustment_rate: None,
         }
     }
 
@@ -816,16 +862,14 @@ impl AutoSetupConfig {
         if let Some((min, max)) = self.gas_prices {
             genesis_builder = genesis_builder.gas_prices(min, max);
         }
+        if let Some(gas_price_adjustment_rate) = self.gas_price_adjustment_rate {
+            genesis_builder = genesis_builder.gas_price_adjustment_rate(gas_price_adjustment_rate);
+        }
         for (account_id, balance) in self.user_accounts {
             genesis_builder = genesis_builder.add_user_account_simple(account_id, balance);
         }
         let genesis = genesis_builder.build();
-        let account_ids = if self.enable_rpc {
-            validators_spec_clients_with_rpc(&validators_spec)
-        } else {
-            validators_spec_clients(&validators_spec)
-        };
-        let mut clients: Vec<ClientSpec> = account_ids
+        let mut clients: Vec<ClientSpec> = validators_spec_clients(&validators_spec)
             .into_iter()
             .map(|account_id| ClientSpec { account_id, client_type: ClientType::Regular })
             .collect();
@@ -884,29 +928,4 @@ enum WarmupMode {
     Skip,
     /// Do not auto-warmup, but the caller is expected to call `warmup()` manually.
     Manual,
-}
-
-fn default_testloop_state_sync_config(tempdir: &PathBuf) -> StateSyncConfig {
-    let external_storage_location =
-        ExternalStorageLocation::Filesystem { root_dir: tempdir.join("state_sync") };
-    StateSyncConfig {
-        dump: Some(DumpConfig {
-            iteration_delay: Some(Duration::seconds(1)),
-            location: external_storage_location.clone(),
-            credentials_file: None,
-            restart_dump_for_shards: None,
-        }),
-        sync: SyncConfig::ExternalStorage(ExternalStorageConfig {
-            location: external_storage_location,
-            num_concurrent_requests: 1,
-            num_concurrent_requests_during_catchup: 1,
-            // We go straight to storage here because the network layer basically
-            // doesn't exist in testloop. We could mock a bunch of stuff to make
-            // the clients transfer state parts "peer to peer" but we wouldn't really
-            // gain anything over having them dump parts to a tempdir.
-            external_storage_fallback_threshold: 0,
-        }),
-        concurrency: Default::default(),
-        parts_compression_lvl: Default::default(),
-    }
 }

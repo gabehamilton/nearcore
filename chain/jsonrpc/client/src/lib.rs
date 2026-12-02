@@ -6,14 +6,16 @@ use near_jsonrpc_primitives::types::changes::{
     RpcStateChangesInBlockByTypeRequest, RpcStateChangesInBlockByTypeResponse,
     RpcStateChangesInBlockRequest, RpcStateChangesInBlockResponse,
 };
+use near_jsonrpc_primitives::types::indexer::{RpcIndexerBlockRequest, RpcIndexerBlockResponse};
 use near_jsonrpc_primitives::types::receipts::{
     RpcReceiptRequest, RpcReceiptResponse, RpcReceiptToTxRequest, RpcReceiptToTxResponse,
 };
 use near_jsonrpc_primitives::types::transactions::{
-    RpcSendTransactionRequest, RpcTransactionResponse, RpcTransactionStatusRequest,
+    RpcSendTransactionEnvelopeRequest, RpcTransactionResponse, RpcTransactionStatusRequest,
 };
 use near_jsonrpc_primitives::types::validator::RpcValidatorsOrderedRequest;
 use near_primitives::hash::CryptoHash;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{BlockId, BlockReference, EpochReference, MaybeBlockId, ShardId};
 use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{
@@ -163,7 +165,7 @@ impl RpcTransport for ReqwestTransport {
     }
 }
 
-/// Prepare a `RPCRequest` with a given transport, method and parameters.
+/// Prepare a `RpcRequest` with a given transport, method and parameters.
 fn call_method<P, R>(transport: &Arc<dyn RpcTransport>, method: &str, params: P) -> RpcRequest<R>
 where
     P: serde::Serialize,
@@ -229,12 +231,23 @@ impl JsonRpcClient {
         JsonRpcClient { transport, server_addr: None }
     }
 
-    pub fn broadcast_tx_async(&self, tx: String) -> RpcRequest<String> {
+    pub fn broadcast_tx_async(&self, tx: String) -> RpcRequest<Option<String>> {
         call_method(&self.transport, "broadcast_tx_async", [tx])
     }
 
     pub fn broadcast_tx_commit(&self, tx: String) -> RpcRequest<RpcTransactionResponse> {
         call_method(&self.transport, "broadcast_tx_commit", [tx])
+    }
+
+    pub fn experimental_indexer_block(
+        &self,
+        block_hash: CryptoHash,
+    ) -> RpcRequest<RpcIndexerBlockResponse> {
+        call_method(
+            &self.transport,
+            "EXPERIMENTAL_indexer_block",
+            RpcIndexerBlockRequest { block_hash },
+        )
     }
 
     pub fn status(&self) -> RpcRequest<StatusResponse> {
@@ -290,6 +303,14 @@ impl JsonRpcClient {
         call_method(&self.transport, "tx", request)
     }
 
+    pub fn tx_status(
+        &self,
+        request: RpcTransactionStatusRequest,
+    ) -> RpcRequest<RpcTransactionResponse> {
+        call_method(&self.transport, "tx_status", request)
+    }
+
+    #[deprecated(since = "2.14.0", note = "Use `tx_status` method instead")]
     #[allow(non_snake_case)]
     pub fn EXPERIMENTAL_tx_status(
         &self,
@@ -460,10 +481,11 @@ impl JsonRpcClient {
 
     pub fn send_tx(
         &self,
-        signed_transaction: near_primitives::transaction::SignedTransaction,
+        transaction: impl Into<TransactionEnvelope>,
         wait_until: near_primitives::views::TxExecutionStatus,
     ) -> RpcRequest<RpcTransactionResponse> {
-        let request = RpcSendTransactionRequest { signed_transaction, wait_until };
+        let request =
+            RpcSendTransactionEnvelopeRequest { transaction: transaction.into(), wait_until };
         call_method(&self.transport, "send_tx", request)
     }
 }

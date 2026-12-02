@@ -37,7 +37,6 @@ pub(crate) struct BalanceMismatchError {
     pub actual: Balance,
 }
 
-// Returns the head with the smallest height
 pub(crate) fn get_smallest_height_head(clients: &[&Client]) -> Arc<Tip> {
     clients
         .iter()
@@ -150,8 +149,11 @@ pub(crate) fn execute_money_transfers_with_delay(
                     amount,
                     anchor_hash,
                 );
-                let process_tx_request =
-                    ProcessTxRequest { transaction: tx, is_forwarded: false, check_only: false };
+                let process_tx_request = ProcessTxRequest {
+                    transaction: tx.into(),
+                    is_forwarded: false,
+                    check_only: false,
+                };
                 node_data[i % num_clients].rpc_handler_sender.send(process_tx_request);
             },
         );
@@ -184,7 +186,7 @@ pub fn check_txs(
     let rpc = rpc_client(test_loop_data, node_datas, rpc_id);
 
     for &tx in txs {
-        let tx_outcome = rpc.chain.get_partial_transaction_result(&tx);
+        let tx_outcome = rpc.chain.chain_store().get_partial_transaction_result(&tx);
         let status = tx_outcome.as_ref().map(|o| o.status.clone());
         let status = status.unwrap();
         tracing::info!(target: "test", ?tx, ?status, "transaction status");
@@ -223,92 +225,6 @@ pub fn get_shared_block_hash(
         .min_by_key(|&(height, _)| height)
         .unwrap();
     block_hash
-}
-
-/// Run a transaction until completion and assert that the result is "success".
-/// Returns the transaction result.
-pub fn run_tx(
-    test_loop: &mut TestLoopV2,
-    rpc_id: &AccountId,
-    tx: SignedTransaction,
-    node_datas: &[NodeExecutionData],
-    maximum_duration: Duration,
-) -> Vec<u8> {
-    let tx_res = execute_tx(
-        test_loop,
-        rpc_id,
-        TransactionRunner::new(tx, true),
-        node_datas,
-        maximum_duration,
-    )
-    .unwrap();
-    assert_matches!(tx_res.status, FinalExecutionStatus::SuccessValue(_));
-    match tx_res.status {
-        FinalExecutionStatus::SuccessValue(res) => res,
-        _ => unreachable!(),
-    }
-}
-
-/// Run multiple transactions in parallel and wait for all of them to complete.
-/// The transactions are expected to be valid, the function will panic if any transaction fails.
-pub fn run_txs_parallel(
-    test_loop: &mut TestLoopV2,
-    txs: Vec<SignedTransaction>,
-    node_datas: &[NodeExecutionData],
-    maximum_duration: Duration,
-) {
-    let mut tx_runners = txs.into_iter().map(|tx| TransactionRunner::new(tx, true)).collect_vec();
-
-    let tx_processor_sender = &node_datas[0].rpc_handler_sender;
-    let future_spawner = test_loop.future_spawner("TransactionRunner");
-
-    test_loop.run_until(
-        |tl_data| {
-            let client = &tl_data.get(&node_datas[0].client_sender.actor_handle()).client;
-            let mut all_ready = true;
-            for runner in &mut tx_runners {
-                match runner.poll_assert_success(tx_processor_sender, client, &future_spawner) {
-                    Poll::Pending => all_ready = false,
-                    Poll::Ready(_) => {}
-                }
-            }
-
-            all_ready
-        },
-        maximum_duration,
-    );
-}
-
-/// Submit a transaction inside `tx_runner` and wait for the execution result.
-/// For invalid transactions returns an error.
-/// For valid transactions returns the execution result (which could have an execution error inside, check it!).
-pub fn execute_tx(
-    test_loop: &mut TestLoopV2,
-    rpc_id: &AccountId,
-    mut tx_runner: TransactionRunner,
-    node_datas: &[NodeExecutionData],
-    maximum_duration: Duration,
-) -> Result<FinalExecutionOutcomeView, InvalidTxError> {
-    let client_sender = &get_node_data(node_datas, rpc_id).client_sender;
-    let tx_processor_sender = &get_node_data(node_datas, rpc_id).rpc_handler_sender;
-    let future_spawner = test_loop.future_spawner("TransactionRunner");
-
-    let mut res = None;
-    test_loop.run_until(
-        |tl_data| {
-            let client = &tl_data.get(&client_sender.actor_handle()).client;
-            match tx_runner.poll(tx_processor_sender, client, &future_spawner) {
-                Poll::Pending => false,
-                Poll::Ready(tx_res) => {
-                    res = Some(tx_res);
-                    true
-                }
-            }
-        },
-        maximum_duration,
-    );
-
-    res.unwrap()
 }
 
 /// Creates account ids for the given number of accounts.
@@ -392,7 +308,7 @@ impl TransactionRunner {
         }
 
         if let Ok(final_res) =
-            client.chain.get_final_transaction_result(&self.transaction.get_hash())
+            client.chain.chain_store().get_final_transaction_result(&self.transaction.get_hash())
         {
             // Transaction execution is finished, save and return the final result.
             self.final_result = Some(Ok(final_res.clone()));
@@ -429,7 +345,7 @@ impl TransactionRunner {
         future_spawner: &TestLoopFutureSpawner,
     ) {
         let process_tx_request = ProcessTxRequest {
-            transaction: self.transaction.clone(),
+            transaction: self.transaction.clone().into(),
             is_forwarded: false,
             check_only: false,
         };
@@ -460,7 +376,7 @@ impl TransactionRunner {
             }
         };
         let res = match process_tx_response {
-            ProcessTxResponse::NoResponse => panic!("NoResponse indicates an error"),
+            ProcessTxResponse::Dropped => panic!("transaction was dropped"),
             ProcessTxResponse::RequestRouted | // Ok, transaction forwarded to a validator node
             ProcessTxResponse::ValidTx => TxProcessingResult::Ok,
             ProcessTxResponse::InvalidTx(err) => match err {
@@ -472,6 +388,7 @@ impl TransactionRunner {
             ProcessTxResponse::DoesNotTrackShard => {
                 panic!("Transaction submitted to a node that doesn't track the shard")
             }
+            ProcessTxResponse::InternalError(err) => panic!("process_tx failed: {err}"),
         };
         Some(res)
     }

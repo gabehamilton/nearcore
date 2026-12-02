@@ -38,6 +38,11 @@ pub fn random_config() -> RuntimeConfig {
                 )
             },
         }),
+        min_gas_purchase_price: Balance::from_yoctonear(rng.next_u64() as u128 % 1000),
+        // The fees above are tiny random numbers, set account_creation_charge to zero so that the
+        // invariant `min_gas_purchase_price * create_account.exec >= account_creation_charge`
+        // always holds.
+        account_creation_charge: Balance::ZERO,
         ..RuntimeConfig::test()
     }
 }

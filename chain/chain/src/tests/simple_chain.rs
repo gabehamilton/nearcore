@@ -2,13 +2,40 @@ use crate::near_chain_primitives::error::BlockKnownError;
 use crate::test_utils::{setup, wait_for_all_blocks_in_processing};
 use crate::{BlockProcessingArtifact, ChainStoreAccess, Error};
 use assert_matches::assert_matches;
+use near_async::messaging::{IntoSender, noop};
 use near_async::time::{Clock, Duration, FakeClock, Utc};
+use near_crypto::InMemorySigner;
 use near_o11y::testonly::init_test_logger;
 #[cfg(feature = "test_features")]
 use near_primitives::optimistic_block::OptimisticBlock;
+use near_primitives::transaction::{EccTransaction, SignedTransaction};
 use near_primitives::types::EpochId;
 use near_primitives::{hash::CryptoHash, test_utils::TestBlockBuilder, types::Balance};
 use std::sync::Arc;
+
+/// An ECC has no block hash, so it is exempt from the validity period, while a signed
+/// transaction anchored at an unknown block is not.
+#[test]
+fn test_ecc_is_exempt_from_validity_period() {
+    let (chain, _, _, _) = setup(FakeClock::default().clock());
+    let genesis = chain.genesis_block();
+
+    let signer = InMemorySigner::test_signer(&"test".parse().unwrap());
+    let signed_tx = SignedTransaction::send_money(
+        1,
+        "test".parse().unwrap(),
+        "test".parse().unwrap(),
+        &signer,
+        Balance::from_yoctonear(1),
+        CryptoHash::hash_bytes(b"unknown block"),
+    );
+    let ecc = EccTransaction::new("test".parse().unwrap(), vec![]);
+    let transactions = [ecc.into(), signed_tx.into()];
+
+    let validity =
+        chain.chain_store().compute_transaction_validity(genesis.header(), &transactions);
+    assert_eq!(validity, vec![true, false]);
+}
 
 #[test]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
@@ -36,10 +63,10 @@ fn build_chain() {
     let hash = chain.head().unwrap().last_block_hash;
     if cfg!(feature = "nightly") {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"3yHW7CNSBEnCA4WZtsTqLw1qoMsBSt1S5yyyW91dYp2m");
+        insta::assert_snapshot!(hash, @"AiT4cS2JKudRd44itswGppa6LyCfu6zFLFwmhBxgP6d9");
     } else {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"AbVLVqR2U1UA8cXU94p4XZ4LpnbZFRVqKiKB2ykoXQu4");
+        insta::assert_snapshot!(hash, @"8vSa6ZurjAqiAnpV4wd23KjeAFLVhbwyDPJbfongBmY2");
     }
 
     for i in 1..5 {
@@ -56,10 +83,10 @@ fn build_chain() {
     let hash = chain.head().unwrap().last_block_hash;
     if cfg!(feature = "nightly") {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"3DLBidGchB9hJw6esVHL56UpBEDbUH8AjNyXz5LjEbma");
+        insta::assert_snapshot!(hash, @"FWS47vsoSEx3JaB3HvzVmjfdbdrWKhAnBrcd72qte93H");
     } else {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"ECiXkcbtKnpweHE3ssbFoqZ84zZnHohHjgKA5cxMWQpa");
+        insta::assert_snapshot!(hash, @"87nFAMnaKVg3fjVKYFs6zmKarwy7moizoiPHxzLLS9Sj");
     }
 }
 
@@ -86,7 +113,10 @@ fn build_chain_with_orphans() {
     assert_matches!(chain.process_block_test(blocks.pop().unwrap()).unwrap_err(), Error::Orphan);
     chain.process_block_test(blocks.pop().unwrap()).unwrap();
     while wait_for_all_blocks_in_processing(&mut chain) {
-        chain.postprocess_ready_blocks(&mut BlockProcessingArtifact::default(), None);
+        chain.postprocess_ready_blocks(
+            &mut BlockProcessingArtifact::default(),
+            noop().into_sender(),
+        );
     }
     assert_eq!(chain.head().unwrap().height, 10);
     assert_matches!(
@@ -306,7 +336,7 @@ fn test_pending_block() {
         .process_optimistic_block(
             optimistic_block,
             block2.chunks().iter_raw().cloned().collect(),
-            None,
+            noop().into_sender(),
         )
         .unwrap();
 
@@ -314,7 +344,7 @@ fn test_pending_block() {
         block2.clone().into(),
         crate::Provenance::PRODUCED,
         &mut BlockProcessingArtifact::default(),
-        None,
+        noop().into_sender(),
     );
     let Err(err) = &result else {
         panic!("Block processing should not succeed");
@@ -329,7 +359,7 @@ fn test_pending_block() {
     // Process optimistic block
     let mut block_processing_artifact = BlockProcessingArtifact::default();
     while wait_for_all_blocks_in_processing(&mut chain) {
-        chain.postprocess_ready_blocks(&mut block_processing_artifact, None);
+        chain.postprocess_ready_blocks(&mut block_processing_artifact, noop().into_sender());
     }
 
     // Verify the block is no longer in the pending pool
@@ -337,7 +367,7 @@ fn test_pending_block() {
 
     // Wait for the pending block to be processed
     while wait_for_all_blocks_in_processing(&mut chain) {
-        chain.postprocess_ready_blocks(&mut block_processing_artifact, None);
+        chain.postprocess_ready_blocks(&mut block_processing_artifact, noop().into_sender());
     }
 
     // Verify the block is now in the chain
@@ -395,7 +425,7 @@ fn test_pending_block_same_height() {
 
     // Process the optimistic block
     let chunk_headers = block2.chunks().iter_raw().cloned().collect();
-    chain.process_optimistic_block(optimistic_block, chunk_headers, None).unwrap();
+    chain.process_optimistic_block(optimistic_block, chunk_headers, noop().into_sender()).unwrap();
 
     // Check that processing the first copy is failed due to optimistic block
     // in processing.
@@ -403,7 +433,7 @@ fn test_pending_block_same_height() {
         block2.into(),
         crate::Provenance::PRODUCED,
         &mut BlockProcessingArtifact::default(),
-        None,
+        noop().into_sender(),
     );
     let Err(err) = &result_a else {
         panic!("Block processing should not succeed");

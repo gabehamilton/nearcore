@@ -15,7 +15,7 @@ fn test_create_top_level_accounts() {
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     genesis.config.protocol_version = PROTOCOL_VERSION;
-    let runtime_config = near_parameters::RuntimeConfigStore::new(None);
+    let runtime_config = near_parameters::RuntimeConfigStore::new();
     let mut env = TestEnv::builder(&genesis.config)
         .nightshade_runtimes_with_runtime_config_store(&genesis, vec![runtime_config])
         .build();
@@ -40,8 +40,7 @@ fn test_create_top_level_accounts() {
             1 + index as u64 * epoch_length,
             PROTOCOL_VERSION,
         );
-        let transaction_result =
-            env.clients[0].chain.get_final_transaction_result(&tx_hash).unwrap();
+        let transaction_result = env.get_final_transaction_result(&tx_hash).unwrap();
         assert_eq!(
             transaction_result.status,
             FinalExecutionStatus::Failure(

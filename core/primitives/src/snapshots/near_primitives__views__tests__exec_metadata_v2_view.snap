@@ -238,6 +238,16 @@ snapshot_kind: text
     },
     {
       "cost_category": "WASM_HOST_COST",
+      "cost": "ML_DSA_VERIFY_BASE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "ML_DSA_VERIFY_BYTE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
       "cost": "P256_VERIFY_BASE",
       "gas_used": "0"
     },
@@ -305,6 +315,36 @@ snapshot_kind: text
       "cost_category": "WASM_HOST_COST",
       "cost": "SHA256_BYTE",
       "gas_used": "16"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_256_BASE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_256_BYTE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_384_BASE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_384_BYTE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_512_BASE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "SHA3_512_BYTE",
+      "gas_used": "0"
     },
     {
       "cost_category": "WASM_HOST_COST",
@@ -420,6 +460,16 @@ snapshot_kind: text
       "cost_category": "WASM_HOST_COST",
       "cost": "TOUCHING_TRIE_NODE",
       "gas_used": "46"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "UNIVERSAL_STATE_INIT_TO_ACCOUNT_ID_BASE",
+      "gas_used": "0"
+    },
+    {
+      "cost_category": "WASM_HOST_COST",
+      "cost": "UNIVERSAL_STATE_INIT_TO_ACCOUNT_ID_BYTE",
+      "gas_used": "0"
     },
     {
       "cost_category": "WASM_HOST_COST",

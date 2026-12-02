@@ -5,21 +5,22 @@
 //! Unfortunately, this is not the case today. We are in the process of refactoring ClientActor
 //! <https://github.com/near/nearcore/issues/7899>
 
-#[cfg(feature = "test_features")]
 pub use crate::chunk_producer::AdvProduceChunksMode;
-#[cfg(feature = "test_features")]
 use crate::client::AdvProduceBlocksMode;
 use crate::client::{CatchupState, Client, EPOCH_START_INFO_BLOCKS};
 use crate::config_updater::ConfigUpdater;
 use crate::debug::new_network_info_view;
 use crate::info::{InfoHelper, display_sync_status};
 use crate::pending_transaction_queue::ShardedPendingTransactionQueue;
+use crate::spice::chunk_executor_actor::ChunkExecutorSenderForClient;
 use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 use crate::stateless_validation::chunk_validation_actor::{
     ChunkValidationActor, ChunkValidationSender,
 };
 use crate::stateless_validation::partial_witness::partial_witness_actor::PartialWitnessSenderForClient;
 use crate::sync::handler::SyncHandlerRequest;
+use crate::sync::header::MAX_BLOCK_HEADERS;
+use crate::sync::peers::{PeerAdvertisedHead, SyncPeers};
 use crate::sync::state::chain_requests::{
     ChainFinalizationRequest, ChainSenderForStateSync, StateHeaderValidationRequest,
 };
@@ -30,15 +31,15 @@ use near_async::messaging::{
     self, CanSend, Handler, IntoMultiSender, IntoSender as _, LateBoundSender, Sender,
 };
 use near_async::multithread::MultithreadRuntimeHandle;
+use near_async::time::Duration;
 use near_async::time::{Clock, Utc};
-use near_async::time::{Duration, Instant};
 use near_async::tokio::TokioRuntimeHandle;
 use near_async::{ActorSystem, MultiSend, MultiSenderFrom};
 use near_chain::ApplyChunksSpawner;
-#[cfg(feature = "test_features")]
 use near_chain::ChainStoreAccess;
 use near_chain::chain::{
     ApplyChunksDoneMessage, BlockCatchUpRequest, BlockCatchUpResponse, PostStateReadyMessage,
+    VerifyBlockHashAndSignatureResult,
 };
 use near_chain::resharding::types::ReshardingSender;
 use near_chain::spice::chain::SpiceChainReader;
@@ -61,30 +62,28 @@ use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::{
     BlockApproval, BlockHeadersResponse, BlockResponse, OptimisticBlockMessage, SetNetworkInfo,
-    StateResponse, StateResponseReceived,
+    StateRequestUpdate, StateRequestUpdateMessage,
 };
 use near_network::types::ReasonForBan;
 use near_network::types::{
-    NetworkInfo, NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest,
+    NetworkInfo, NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest, SnapshotHostEvent,
 };
 use near_o11y::span_wrapped_msg::SpanWrapped;
 use near_primitives::block::Tip;
 use near_primitives::block_header::ApprovalType;
 use near_primitives::epoch_info::RngSeed;
 use near_primitives::hash::CryptoHash;
-use near_primitives::network::{AnnounceAccount, PeerId};
-use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::network::PeerId;
+use near_primitives::types::{AccountId, BlockHeight, EpochHeight};
 use near_primitives::unwrap_or_return;
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, get_protocol_upgrade_schedule};
 use near_primitives::views::{DetailedDebugStatus, ValidatorInfo};
-#[cfg(feature = "test_features")]
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
 use near_telemetry::TelemetryEvent;
 use parking_lot::Mutex;
-use rand::seq::SliceRandom;
-use rand::{Rng, thread_rng};
+use rand::Rng;
 use std::fmt;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -109,9 +108,9 @@ impl fmt::Display for ShutdownReason {
     }
 }
 
-/// Multiplier on `max_block_time` to wait until deciding that chain stalled.
+/// Multiplier on `max_block_production_delay` to wait until deciding that chain stalled.
 const STATUS_WAIT_TIME_MULTIPLIER: i32 = 10;
-/// `max_block_production_time` times this multiplier is how long we wait before rebroadcasting
+/// `max_block_production_delay` times this multiplier is how long we wait before rebroadcasting
 /// the current `head`
 const HEAD_STALL_MULTIPLIER: u32 = 4;
 
@@ -151,7 +150,7 @@ pub struct StartClientResult {
 }
 
 pub struct SpiceClientConfig {
-    pub chunk_executor_sender: Sender<ProcessedBlock>,
+    pub chunk_executor_sender: ChunkExecutorSenderForClient,
     pub spice_chunk_validator_sender: Sender<ProcessedBlock>,
     pub spice_data_distributor_sender: Sender<ProcessedBlock>,
     pub spice_core_writer_sender: Sender<ProcessedBlock>,
@@ -299,7 +298,7 @@ pub struct SyncJobsSenderForClient {
 }
 
 pub struct ClientActor {
-    clock: Clock,
+    pub(crate) clock: Clock,
 
     /// Adversarial controls
     pub adv: crate::adversarial::Controls,
@@ -310,8 +309,6 @@ pub struct ClientActor {
     /// Identity that represents this Client at the network level.
     /// It is used as part of the messages that identify this client.
     node_id: PeerId,
-    /// Last time we announced our accounts as validators.
-    last_validator_announce_time: Option<Instant>,
     /// Info helper.
     info_helper: InfoHelper,
 
@@ -325,6 +322,8 @@ pub struct ClientActor {
     sync_timer_next_attempt: near_async::time::Utc,
     sync_started: bool,
     sync_jobs_sender: SyncJobsSenderForClient,
+    /// Epoch of the latest block header, as last reported to the network.
+    reported_header_head_epoch_height: Option<EpochHeight>,
 
     /// The target block height we're waiting for during fast-forward.
     /// Some iff sandbox fast forward is in progress.
@@ -340,7 +339,7 @@ pub struct ClientActor {
 
     /// With spice chunk executor executes chunks asynchronously.
     /// Should be noop sender otherwise.
-    chunk_executor_sender: Sender<ProcessedBlock>,
+    chunk_executor_sender: ChunkExecutorSenderForClient,
 
     /// With spice spice chunk validator validates witnesses for which it
     /// needs to be aware of new blocks.
@@ -430,7 +429,7 @@ impl ClientActor {
         adv: crate::adversarial::Controls,
         config_updater: Option<ConfigUpdater>,
         sync_jobs_sender: SyncJobsSenderForClient,
-        chunk_executor_sender: Sender<ProcessedBlock>,
+        chunk_executor_sender: ChunkExecutorSenderForClient,
         spice_chunk_validator_sender: Sender<ProcessedBlock>,
         spice_data_distributor_sender: Sender<ProcessedBlock>,
         spice_core_writer_sender: Sender<ProcessedBlock>,
@@ -458,20 +457,19 @@ impl ClientActor {
                 tier1_connections: vec![],
                 num_connected_peers: 0,
                 peer_max_count: 0,
-                highest_height_peers: vec![],
                 received_bytes_per_sec: 0,
                 sent_bytes_per_sec: 0,
                 known_producers: vec![],
                 tier1_accounts_keys: vec![],
                 tier1_accounts_data: vec![],
             },
-            last_validator_announce_time: None,
             info_helper,
             block_production_next_attempt: now,
             log_summary_timer_next_attempt: now,
             doomslug_timer_next_attempt: now,
             sync_timer_next_attempt: now,
             sync_started: false,
+            reported_header_head_epoch_height: None,
             #[cfg(feature = "sandbox")]
             fastforward_target_height: None,
             shutdown_signal,
@@ -486,7 +484,6 @@ impl ClientActor {
     }
 }
 
-#[cfg(feature = "test_features")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum AdvProduceBlockHeightSelection {
     /// Place the new block on top of the latest known block. Block's height will be the next
@@ -509,12 +506,12 @@ pub enum AdvProduceBlockHeightSelection {
     },
 }
 
-#[cfg(feature = "test_features")]
 #[derive(Debug)]
 pub enum NetworkAdversarialMessage {
     AdvProduceBlocks(u64, bool),
     AdvProduceChunks(AdvProduceChunksMode),
     AdvInsertInvalidTransactions(bool),
+    AdvProduceMaxGasChunkHeader(bool),
     AdvSwitchToHeight(u64),
     AdvDisableHeaderSync,
     AdvDisableDoomslug,
@@ -522,20 +519,17 @@ pub enum NetworkAdversarialMessage {
     AdvCheckStorageConsistency,
 }
 
-#[cfg(feature = "test_features")]
 impl Handler<NetworkAdversarialMessage> for ClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) {
         Handler::<NetworkAdversarialMessage, Option<u64>>::handle(self, msg);
     }
 }
 
-#[cfg(feature = "test_features")]
 impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) -> Option<u64> {
         match msg {
             NetworkAdversarialMessage::AdvDisableDoomslug => {
                 tracing::info!(target: "adversary", "turning doomslug off");
-                self.adv.set_disable_doomslug(true);
                 self.client.doomslug.adv_disable();
                 self.client.chain.adv_disable_doomslug();
                 None
@@ -605,13 +599,18 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
                 self.client.chunk_producer.adversarial.produce_invalid_tx_in_chunks = on;
                 None
             }
+            NetworkAdversarialMessage::AdvProduceMaxGasChunkHeader(on) => {
+                tracing::info!(target: "adversary", on, "max gas chunk header");
+                self.client.chunk_producer.adversarial.produce_max_gas_chunk_header = on;
+                None
+            }
         }
     }
 }
 
 impl Handler<SpanWrapped<OptimisticBlockMessage>> for ClientActor {
     fn handle(&mut self, msg: SpanWrapped<OptimisticBlockMessage>) {
-        let OptimisticBlockMessage { optimistic_block, from_peer } = msg.span_unwrap();
+        let OptimisticBlockMessage { optimistic_block, from_peer, .. } = msg.span_unwrap();
         tracing::debug!(target: "client", block_height = optimistic_block.inner.block_height, prev_block_hash = ?optimistic_block.inner.prev_block_hash, ?from_peer, "optimistic block message");
 
         self.client.receive_optimistic_block(optimistic_block, &from_peer);
@@ -622,21 +621,22 @@ impl Handler<SpanWrapped<BlockResponse>> for ClientActor {
     fn handle(&mut self, msg: SpanWrapped<BlockResponse>) {
         let BlockResponse { block, peer_id, was_requested } = msg.span_unwrap();
         tracing::debug!(target: "client", block_height = block.header().height(), block_hash = ?block.header().hash(), "received block response");
+        // Feed the verified-height signal before the branching below can drop the block.
+        // A block we requested proves nothing new: we asked for it to reach a height we
+        // already proved, so its approvals need no check here.
+        if !was_requested {
+            self.client.note_verified_peer_height(&block, &peer_id);
+        }
         let blocks_at_height =
             self.client.chain.chain_store().get_all_block_hashes_by_height(block.header().height());
         if was_requested || blocks_at_height.is_empty() {
             // This is a very sneaky piece of logic.
-            if self.maybe_receive_state_sync_blocks(Arc::clone(&block)) {
+            if self.maybe_receive_state_sync_blocks(Arc::clone(&block), &peer_id) {
                 // A node is syncing its state. Don't consider receiving
                 // blocks other than the few special ones that State Sync expects.
                 return;
             }
-            self.client.receive_block(
-                block,
-                peer_id,
-                was_requested,
-                Some(self.client.myself_sender.apply_chunks_done.clone()),
-            );
+            self.client.receive_block(block, peer_id, was_requested);
         } else {
             match self.client.epoch_manager.get_epoch_id_from_prev_block(block.header().prev_hash())
             {
@@ -656,6 +656,16 @@ impl Handler<SpanWrapped<BlockResponse>> for ClientActor {
 impl Handler<SpanWrapped<BlockHeadersResponse>, Result<(), ReasonForBan>> for ClientActor {
     fn handle(&mut self, msg: SpanWrapped<BlockHeadersResponse>) -> Result<(), ReasonForBan> {
         let BlockHeadersResponse(headers, peer_id) = msg.span_unwrap();
+        if headers.len() > MAX_BLOCK_HEADERS as usize {
+            tracing::warn!(
+                target: "client",
+                num_headers = headers.len(),
+                max_headers = MAX_BLOCK_HEADERS,
+                ?peer_id,
+                "received more block headers than requested"
+            );
+            return Err(ReasonForBan::Abusive);
+        }
         if self.receive_headers(headers, peer_id) {
             Ok(())
         } else {
@@ -673,20 +683,22 @@ impl Handler<SpanWrapped<BlockApproval>> for ClientActor {
     }
 }
 
-/// StateResponse is used during StateSync and catchup.
-/// It contains either StateSync header information (that tells us how many parts there are etc) or a single part.
-impl Handler<SpanWrapped<StateResponseReceived>> for ClientActor {
-    fn handle(&mut self, msg: SpanWrapped<StateResponseReceived>) {
-        let StateResponseReceived { peer_id, state_response } = msg.span_unwrap();
-        let hash = state_response.sync_hash();
-        let shard_id = state_response.shard_id();
+/// Updates on the state requests sent during state sync and catchup.
+impl Handler<SpanWrapped<StateRequestUpdateMessage>> for ClientActor {
+    fn handle(&mut self, msg: SpanWrapped<StateRequestUpdateMessage>) {
+        let StateRequestUpdateMessage { peer_id, update } = msg.span_unwrap();
+        let hash = update.sync_hash();
+        let shard_id = update.shard_id();
 
-        match state_response {
-            StateResponse::Ack(ref ack) => {
-                tracing::trace!(target: "sync", %shard_id, ?hash, part_id = ?state_response.part_id_or_header(), ack_body = ?ack.body, "received state request ack");
+        match update {
+            StateRequestUpdate::Ack(ref ack) => {
+                tracing::trace!(target: "sync", %shard_id, ?hash, part_id = ?update.part_or_header(), ack_body = ?ack.body, "received state request ack");
             }
-            StateResponse::State(ref state) => {
-                tracing::trace!(target: "sync", %shard_id, ?hash, part_id = ?state_response.part_id_or_header(), size = ?state.payload_length(), "received state response");
+            StateRequestUpdate::State(ref state) => {
+                tracing::trace!(target: "sync", %shard_id, ?hash, part_id = ?update.part_or_header(), size = ?state.payload_length(), "received state response");
+            }
+            StateRequestUpdate::NotSent { .. } => {
+                tracing::trace!(target: "sync", %shard_id, ?hash, part_id = ?update.part_or_header(), "state request not sent");
             }
         }
 
@@ -698,7 +710,7 @@ impl Handler<SpanWrapped<StateResponseReceived>> for ClientActor {
         {
             if hash == *sync_hash {
                 if let Err(err) =
-                    self.client.sync_handler.state_sync.apply_peer_message(peer_id, state_response)
+                    self.client.sync_handler.state_sync.apply_peer_message(peer_id, update)
                 {
                     tracing::error!(target: "sync", ?err, "error applying state sync response");
                 }
@@ -710,13 +722,13 @@ impl Handler<SpanWrapped<StateResponseReceived>> for ClientActor {
         if let Some(CatchupState { state_sync, .. }) =
             self.client.catchup_state_syncs.get_mut(&hash)
         {
-            if let Err(err) = state_sync.apply_peer_message(peer_id, state_response) {
+            if let Err(err) = state_sync.apply_peer_message(peer_id, update) {
                 tracing::error!(target: "sync", ?err, "error applying catchup state sync response");
             }
             return;
         }
 
-        tracing::error!(target: "sync", ?hash, "state sync received hash that we're not expecting, potential malicious peer or a very delayed response");
+        tracing::debug!(target: "sync", ?hash, %peer_id, "state sync received hash that we're not expecting, potential malicious peer or a very delayed response");
     }
 }
 
@@ -777,11 +789,19 @@ impl Handler<SpanWrapped<Status>, Result<StatusResponse, StatusError>> for Clien
     fn handle(&mut self, msg: SpanWrapped<Status>) -> Result<StatusResponse, StatusError> {
         let msg = msg.span_unwrap();
         let head = self.client.chain.head()?;
+        let protocol_version = self
+            .client
+            .epoch_manager
+            .get_epoch_protocol_version(&head.epoch_id)
+            .into_chain_error()?;
         // For spice, walk back to find the latest executed block for the status
-        // response, since the consensus head may not be executed yet.
-        // In non-spice, this is just the head block as all blocks are considered executed.
-        let head_header =
-            self.spice_chain_reader.find_first_executed_ancestor(&head.last_block_hash)?;
+        // response, since the consensus head may not be executed yet. In non-spice,
+        // all blocks are considered executed, so the head block is the latest executed.
+        let head_header = if ProtocolFeature::Spice.enabled(protocol_version) {
+            self.spice_chain_reader.find_first_executed_ancestor(&head.last_block_hash)?
+        } else {
+            self.client.chain.get_block_header(&head.last_block_hash)?
+        };
         let latest_block_time = head_header.raw_timestamp();
         let head_protocol_version = self
             .client
@@ -966,8 +986,23 @@ impl Handler<SpanWrapped<PostStateReadyMessage>> for ClientActor {
 }
 
 #[derive(Debug)]
+enum HighestHeightSource {
+    Peer(PeerId),
+    OwnHeaderHead,
+}
+
+impl fmt::Display for HighestHeightSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Peer(peer_id) => write!(f, "height advertised by peer: {peer_id}"),
+            Self::OwnHeaderHead => write!(f, "own header head"),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum SyncRequirement {
-    SyncNeeded { peer_id: PeerId, highest_height: BlockHeight, head: Tip },
+    SyncNeeded { source: HighestHeightSource, highest_height: BlockHeight, head: Tip },
     AlreadyCaughtUp { peer_id: PeerId, highest_height: BlockHeight, head: Tip },
     NoPeers,
     AdvHeaderSyncDisabled,
@@ -992,12 +1027,12 @@ impl SyncRequirement {
 impl fmt::Display for SyncRequirement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SyncNeeded { peer_id, highest_height, head: my_head } => write!(
+            Self::SyncNeeded { source, highest_height, head: my_head } => write!(
                 f,
-                "sync needed at #{} [{}]. highest height peer: {} at #{}",
+                "sync needed at #{} [{}]. {} at #{}",
                 my_head.height,
                 format_hash(my_head.last_block_hash),
-                peer_id,
+                source,
                 highest_height
             ),
             Self::AlreadyCaughtUp { peer_id, highest_height, head: my_head } => write!(
@@ -1016,6 +1051,26 @@ impl fmt::Display for SyncRequirement {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StateSyncBlockVerdict {
+    Save,
+    Drop,
+}
+
+/// Where a block the node is looking for during state sync is stored. Notice that the sync
+/// hash block is stored differently from the rest.
+#[derive(Debug)]
+enum StateSyncBlockDestination {
+    /// The sync hash block waits in the orphan pool, to be processed once state sync has
+    /// completed.
+    OrphanPool,
+    /// The block before the sync hash block. It does not need to be processed and goes straight to
+    /// storage.
+    Storage,
+    /// An extra block before the prev block, needed for incoming receipts.
+    StorageWithRefcount,
+}
+
 impl ClientActor {
     pub fn start(&mut self, ctx: &mut dyn DelayedActionRunner<Self>) {
         // Start syncing job.
@@ -1029,56 +1084,6 @@ impl ClientActor {
 
         if let Err(err) = self.client.send_network_chain_info() {
             tracing::error!(target: "client", ?err, "failed to update network chain info");
-        }
-    }
-
-    /// Check if client Account Id should be sent and send it.
-    /// Account Id is sent when is not current a validator but are becoming a validator soon.
-    fn check_send_announce_account(&mut self, prev_block_hash: CryptoHash) {
-        // If no peers, there is no one to announce to.
-        if self.network_info.num_connected_peers == 0 {
-            tracing::debug!(target: "client", "no peers: skip account announce");
-            return;
-        }
-
-        // First check that we currently have an AccountId
-        let signer = match self.client.validator_signer.get() {
-            None => return,
-            Some(signer) => signer,
-        };
-
-        let now = self.clock.now();
-        // Check that we haven't announced it too recently
-        if let Some(last_validator_announce_time) = self.last_validator_announce_time {
-            // Don't make announcement if have passed less than half of the time in which other peers
-            // should remove our Account Id from their Routing Tables.
-            if 2 * (now - last_validator_announce_time) < self.client.config.ttl_account_id_router {
-                return;
-            }
-        }
-
-        tracing::debug!(
-            target: "client",
-            validator_id = %signer.validator_id(),
-            last_validator_announce_time = ?self.last_validator_announce_time,
-            "check announce account for validator"
-        );
-
-        // Announce AccountId if client is becoming a validator soon.
-        let next_epoch_id = unwrap_or_return!(
-            self.client.epoch_manager.get_next_epoch_id_from_prev_block(&prev_block_hash)
-        );
-
-        // Check client is part of the futures validators
-        if self.client.is_validator(&next_epoch_id) {
-            tracing::debug!(target: "client", validator_id = %signer.validator_id(), "sending announce account for validator");
-            self.last_validator_announce_time = Some(now);
-
-            let announce_account =
-                AnnounceAccount::new(signer.as_ref(), self.node_id.clone(), next_epoch_id);
-            self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
-                NetworkRequests::AnnounceAccount(announce_account),
-            ));
         }
     }
 
@@ -1313,6 +1318,18 @@ impl ClientActor {
             );
 
             if update_result.validator_signer_updated {
+                // The startup check refuses this pairing, and a key arriving later has to meet
+                // the same refusal, since the writer would archive its own chunk rows under an
+                // inclusion height the chain has not given them yet.
+                if self.client.config.cloud_archival_writer.is_some()
+                    && self.client.validator_signer.get().is_some()
+                {
+                    tracing::error!(
+                        target: "client",
+                        "dropping a hot-loaded validator key: a cloud archival writer must not produce chunks"
+                    );
+                    self.client.update_validator_signer(None);
+                }
                 if let Some(validator_signer) = self.client.validator_signer.get() {
                     check_validator_tracked_shards(&self.client, validator_signer.validator_id())
                         .expect("Could not check validator tracked shards");
@@ -1343,8 +1360,9 @@ impl ClientActor {
 
         let timer = metrics::CHECK_TRIGGERS_TIME.start_timer();
         if self.sync_started {
+            let sync_wait_period = self.sync_wait_period();
             self.sync_timer_next_attempt = self.run_timer(
-                self.sync_wait_period(),
+                sync_wait_period,
                 self.sync_timer_next_attempt,
                 ctx,
                 |act, _| act.run_sync_step(),
@@ -1418,6 +1436,7 @@ impl ClientActor {
             msg.key,
             msg.shard_uid,
             msg.post_state.trie_update,
+            msg.post_state.new_nodes,
             msg.prev_block_context,
             msg.prev_chunk_tx_hashes,
             tx_validity_period_check,
@@ -1437,10 +1456,7 @@ impl ClientActor {
     /// and we want to prioritize block processing.
     fn try_process_unfinished_blocks(&mut self) {
         let _span = debug_span!(target: "client", "try_process_unfinished_blocks").entered();
-        let (accepted_blocks, errors) = self.client.postprocess_ready_blocks(
-            Some(self.client.myself_sender.apply_chunks_done.clone()),
-            true,
-        );
+        let (accepted_blocks, errors) = self.client.postprocess_ready_blocks(true);
         if !errors.is_empty() {
             tracing::error!(target: "client", ?errors, "try_process_unfinished_blocks got errors");
         }
@@ -1503,11 +1519,7 @@ impl ClientActor {
         ));
         // We've produced the block so that counts as validated block.
         let block = MaybeValidated::from_validated(block);
-        let res = self.client.start_process_block(
-            block,
-            Provenance::PRODUCED,
-            Some(self.client.myself_sender.apply_chunks_done.clone()),
-        );
+        let res = self.client.start_process_block(block, Provenance::PRODUCED);
         let Err(error) = res else {
             return Ok(());
         };
@@ -1559,9 +1571,9 @@ impl ClientActor {
         self.client.save_optimistic_block(&optimistic_block);
         self.client.chain.optimistic_block_chunks.add_block(optimistic_block);
 
-        self.client.chain.maybe_process_optimistic_block(Some(
-            self.client.myself_sender.apply_chunks_done.clone(),
-        ));
+        self.client
+            .chain
+            .maybe_process_optimistic_block(self.client.myself_sender.apply_chunks_done.clone());
 
         Ok(())
     }
@@ -1628,11 +1640,10 @@ impl ClientActor {
             num_blocks = accepted_blocks.len())
         .entered();
         for accepted_block in accepted_blocks {
-            let block = self.client.chain.get_block(&accepted_block).unwrap().clone();
+            let block = self.client.chain.get_block(&accepted_block).unwrap();
             tracing::debug!(target: "client", height=block.header().height(), "process_accepted_block");
             self.send_chunks_metrics(&block);
             self.send_block_metrics(&block);
-            self.check_send_announce_account(*block.header().last_final_block());
             self.chunk_executor_sender.send(ProcessedBlock { block_hash: accepted_block });
             self.spice_chunk_validator_sender.send(ProcessedBlock { block_hash: accepted_block });
             self.spice_data_distributor_sender.send(ProcessedBlock { block_hash: accepted_block });
@@ -1663,47 +1674,156 @@ impl ClientActor {
     }
 
     /// Check whether need to (continue) sync.
-    /// Also return higher height with known peers at that height.
+    /// Also return the height to sync to, from a peer or from our own header head.
     fn syncing_info(&self) -> Result<SyncRequirement, near_chain::Error> {
         if self.adv.disable_header_sync() {
             return Ok(SyncRequirement::AdvHeaderSyncDisabled);
         }
 
         let head = self.client.chain.head()?;
-        let is_syncing = self.client.sync_handler.sync_status.is_syncing();
+        let head = Tip::clone(&head);
 
-        // Only consider peers whose latest block is not invalid blocks
-        let eligible_peers: Vec<_> = self
-            .network_info
-            .highest_height_peers
-            .iter()
-            .filter(|p| !self.client.chain.is_block_invalid(&p.highest_block_hash))
-            .collect();
-        metrics::PEERS_WITH_INVALID_HASH
-            .set(self.network_info.highest_height_peers.len() as i64 - eligible_peers.len() as i64);
-        let peer_info = if let Some(peer_info) = eligible_peers.choose(&mut thread_rng()) {
-            peer_info
+        let from_peers = if self.head_is_stale(&head)? {
+            // Head hasn't advanced in ~1 epoch: we really are behind (a peer can't
+            // fake this), so use the unvalidated claimed heights to decide how far
+            // behind we are; the proof and downstream checks re-validate the target.
+            self.sync_requirement_from_claimed_peers(head.clone())
         } else {
-            return Ok(SyncRequirement::NoPeers);
+            // Head is recent, so we still know the validator set for nearby heights
+            // and can verify a peer's advertised height before entering sync.
+            self.sync_requirement_from_verified_peers(head.clone())
         };
+        // After state sync the verified peer heights sit below the new head, so peers read as
+        // level with us. Our own header head is already ahead and no peer can forge it. It
+        // decides whether to keep syncing, not who to download from.
+        if from_peers.sync_needed()
+            || !matches!(self.client.sync_handler.sync_status, SyncStatus::BlockSync { .. })
+        {
+            return Ok(from_peers);
+        }
+        let shutdown_height = self.client.config.expected_shutdown.get().unwrap_or(u64::MAX);
+        let highest_height = self.client.chain.header_head()?.height.min(shutdown_height);
+        if highest_height <= head.height {
+            return Ok(from_peers);
+        }
+        Ok(SyncRequirement::SyncNeeded {
+            source: HighestHeightSource::OwnHeaderHead,
+            highest_height,
+            head,
+        })
+    }
 
+    /// True when our head has not advanced in ~1 epoch of wall-clock time: the
+    /// point where our known validator sets (current + next epoch) stop covering
+    /// the tip. Uses the head's producer-signed timestamp, so a peer can't forge it.
+    fn head_is_stale(&self, head: &Tip) -> Result<bool, near_chain::Error> {
+        let head_header = self.client.chain.get_block_header(&head.last_block_hash)?;
+        let head_time = head_header.timestamp();
+        let now = self.clock.now_utc();
+        if now <= head_time {
+            return Ok(false);
+        }
+        let epoch_length = self.client.chain.epoch_length;
+        let one_epoch = self.client.config.min_block_production_delay.get() * epoch_length as u32;
+        Ok(now - head_time >= one_epoch)
+    }
+
+    fn peers_with_invalid_head(&self) -> usize {
+        self.network_info
+            .connected_peers
+            .iter()
+            .filter(|peer| {
+                peer.full_peer_info
+                    .chain_info
+                    .last_block
+                    .as_ref()
+                    .is_some_and(|block| self.client.chain.is_block_invalid(&block.hash))
+            })
+            .count()
+    }
+
+    /// Peers we may ask: connected, advertising a head above ours, and not known
+    /// to be on an invalid one. Which of them to ask is `PeerSelector`'s to say.
+    fn peers_advertising_above(&self, head_height: BlockHeight) -> Vec<PeerAdvertisedHead> {
+        self.network_info
+            .connected_peers
+            .iter()
+            .filter_map(|peer| PeerAdvertisedHead::from_full_peer_info(&peer.full_peer_info))
+            .filter(|peer| {
+                peer.highest_block_height > head_height
+                    && !self.client.chain.is_block_invalid(&peer.highest_block_hash)
+            })
+            .collect()
+    }
+
+    /// Sync decision from unverified advertised heights. Used only once our own
+    /// clock already shows we are behind.
+    fn sync_requirement_from_claimed_peers(&self, head: Tip) -> SyncRequirement {
+        metrics::PEERS_WITH_INVALID_HASH.set(self.peers_with_invalid_head() as i64);
+        let eligible_peers = self.peers_advertising_above(head.height);
+        let now = self.clock.now_utc();
+        let selector = &self.client.sync_handler.peer_selector;
+        let trigger_height = self.client.sync_trigger_height(head.height);
+        let Some(peer_info) =
+            selector.sync_target_from_claimed_peers(&eligible_peers, trigger_height, now)
+        else {
+            return SyncRequirement::NoPeers;
+        };
         let peer_id = peer_info.peer_info.id.clone();
         let shutdown_height = self.client.config.expected_shutdown.get().unwrap_or(u64::MAX);
         let highest_height = peer_info.highest_block_height.min(shutdown_height);
-        let head = Tip::clone(&head);
+        self.sync_requirement(peer_id, highest_height, head)
+    }
 
-        if is_syncing {
-            if highest_height <= head.height {
-                Ok(SyncRequirement::AlreadyCaughtUp { peer_id, highest_height, head })
-            } else {
-                Ok(SyncRequirement::SyncNeeded { peer_id, highest_height, head })
+    /// Sync decision from the SetNetworkInfo heights, each capped by what we proved for
+    /// that peer. Their slower push keeps us from syncing over a block we are about to
+    /// process.
+    fn sync_requirement_from_verified_peers(&self, head: Tip) -> SyncRequirement {
+        metrics::PEERS_WITH_INVALID_HASH.set(self.peers_with_invalid_head() as i64);
+        let best_peer = self
+            .network_info
+            .connected_peers
+            .iter()
+            .filter_map(|peer| {
+                let peer_id = &peer.full_peer_info.peer_info.id;
+                let last_block = peer.full_peer_info.chain_info.last_block.as_ref()?;
+                if self.client.chain.is_block_invalid(&last_block.hash) {
+                    return None;
+                }
+                let verified_height =
+                    self.client.verified_peer_heights.get_above(peer_id, head.height);
+                let height = match verified_height {
+                    Some(verified_height) => last_block.height.min(verified_height),
+                    // Nothing proved above our head: read the peer as level with us, so it
+                    // stays a candidate but never a sync target.
+                    None => last_block.height.min(head.height),
+                };
+                Some((peer_id.clone(), height, last_block.height))
+            })
+            .max_by_key(|(_, height, claimed_height)| (*height, *claimed_height));
+        let Some((peer_id, height, _)) = best_peer else {
+            tracing::debug!(target: "sync", connected_peers = self.network_info.connected_peers.len(), "no eligible peer to sync from");
+            return SyncRequirement::NoPeers;
+        };
+        let shutdown_height = self.client.config.expected_shutdown.get().unwrap_or(u64::MAX);
+        let highest_height = height.min(shutdown_height);
+        self.sync_requirement(peer_id, highest_height, head)
+    }
+
+    fn sync_requirement(
+        &self,
+        peer_id: PeerId,
+        highest_height: BlockHeight,
+        head: Tip,
+    ) -> SyncRequirement {
+        if highest_height > self.client.sync_trigger_height(head.height) {
+            SyncRequirement::SyncNeeded {
+                source: HighestHeightSource::Peer(peer_id),
+                highest_height,
+                head,
             }
         } else {
-            if highest_height > head.height + self.client.config.sync_height_threshold {
-                Ok(SyncRequirement::SyncNeeded { peer_id, highest_height, head })
-            } else {
-                Ok(SyncRequirement::AlreadyCaughtUp { peer_id, highest_height, head })
-            }
+            SyncRequirement::AlreadyCaughtUp { peer_id, highest_height, head }
         }
     }
 
@@ -1735,7 +1855,7 @@ impl ClientActor {
             let _span = tracing::debug_span!(target: "client", "catchup").entered();
             if let Err(err) = self.client.run_catchup(
                 &self.sync_jobs_sender.block_catch_up,
-                Some(self.client.myself_sender.apply_chunks_done.clone()),
+                &self.chunk_executor_sender.catchup_finished,
             ) {
                 tracing::error!(target: "client", ?err, "error occurred during catchup for the next epoch");
             }
@@ -1805,6 +1925,11 @@ impl ClientActor {
             }
         };
         self.info_helper.update_sync_requirements_metrics(sync.to_metrics_string());
+        let highest_height = match &sync {
+            SyncRequirement::SyncNeeded { highest_height, .. }
+            | SyncRequirement::AlreadyCaughtUp { highest_height, .. } => Some(*highest_height),
+            SyncRequirement::NoPeers | SyncRequirement::AdvHeaderSyncDisabled => None,
+        };
 
         match sync {
             SyncRequirement::AlreadyCaughtUp { .. }
@@ -1814,25 +1939,58 @@ impl ClientActor {
                     // Initial transition out of "syncing" state.
                     tracing::debug!(target: "sync", prev_sync_status = ?self.client.sync_handler.sync_status, "disabling sync");
                     self.client.sync_handler.sync_status.update(SyncStatus::NoSync);
-                    // Announce this client's account id if their epoch is coming up.
-                    let head = match self.client.chain.head() {
-                        Ok(v) => v,
-                        Err(err) => {
-                            tracing::error!(target: "sync", ?err, "sync: unexpected error");
-                            return;
-                        }
-                    };
-                    self.check_send_announce_account(head.prev_block_hash);
                 }
             }
 
             SyncRequirement::SyncNeeded { highest_height, .. } => {
                 if !currently_syncing {
-                    tracing::info!(target: "client", ?sync, "enabling sync");
+                    tracing::info!(target: "client", %sync, "enabling sync");
                 }
 
                 self.handle_sync_needed(highest_height);
             }
+        }
+
+        if let Some(highest_height) = highest_height {
+            self.report_header_head_epoch(highest_height);
+        }
+    }
+
+    /// Reports the epoch of the latest block header to the network once header sync has brought
+    /// it within an epoch of `highest_height`, and again whenever that epoch changes. Headers
+    /// are verified, so the network can rely on this epoch to discard snapshot host infos that
+    /// claim epochs which don't exist yet. The epoch of the last processed block can't serve:
+    /// on a node that is still syncing it lags the network by many epochs.
+    fn report_header_head_epoch(&mut self, highest_height: BlockHeight) {
+        let header_head = match self.client.chain.header_head() {
+            Ok(header_head) => header_head,
+            Err(err) => {
+                tracing::error!(target: "sync", ?err, "failed to read header head");
+                return;
+            }
+        };
+        // Within an epoch of the tip, the latest header is at most one epoch behind the network,
+        // which is the slack the network allows for infos ahead of the reported epoch.
+        if header_head.height.saturating_add(self.client.chain.epoch_length) < highest_height {
+            return;
+        }
+        let epoch_height = match self.client.epoch_manager.get_epoch_info(&header_head.epoch_id) {
+            Ok(epoch_info) => epoch_info.epoch_height(),
+            Err(err) => {
+                tracing::debug!(target: "sync", ?err, "epoch of header head is not known yet");
+                return;
+            }
+        };
+        if self.reported_header_head_epoch_height == Some(epoch_height) {
+            return;
+        }
+        self.reported_header_head_epoch_height = Some(epoch_height);
+        self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
+            NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::ChainProgressed { epoch_height }),
+        ));
+        // Until we start processing blocks, the TIER1 accounts are derived from the header head.
+        if let Err(err) = self.client.send_network_chain_info() {
+            tracing::error!(target: "client", ?err, "failed to update network chain info");
         }
     }
 
@@ -1841,12 +1999,17 @@ impl ClientActor {
     /// This method performs whatever syncing technique is needed (epoch sync, header sync,
     /// state sync, block sync) to make progress towards bring the node up to date.
     fn handle_sync_needed(&mut self, highest_height: u64) {
+        let head_height = self.client.chain.head().map_or(0, |tip| tip.height);
+        let peers = SyncPeers {
+            highest_height,
+            verified_highest_height: self.client.verified_peer_heights.max_height_across_peers(),
+            peers_ahead: self.peers_advertising_above(head_height),
+        };
         let sync_step_result = match self.client.sync_handler.handle_sync_needed(
             &mut self.client.chain,
             &self.client.shard_tracker,
-            highest_height,
-            &self.network_info.highest_height_peers,
-            Some(self.client.myself_sender.apply_chunks_done.clone()),
+            &peers,
+            self.client.myself_sender.apply_chunks_done.clone(),
         ) {
             Ok(Some(request)) => request,
             Ok(None) => return,
@@ -1866,11 +2029,6 @@ impl ClientActor {
             SyncHandlerRequest::NeedProcessBlockArtifact(block_processing_artifacts) => {
                 self.client.process_block_processing_artifact(block_processing_artifacts);
             }
-            SyncHandlerRequest::EpochSyncDataReset => {
-                if let Some(tx) = self.shutdown_signal.take() {
-                    let _ = tx.send(ShutdownReason::EpochSyncDataReset);
-                }
-            }
         }
     }
 
@@ -1887,6 +2045,43 @@ impl ClientActor {
         )
     }
 
+    /// Verifies a block received while the node is syncing its state, and bans the sender if
+    /// the block is invalid.
+    fn validate_state_sync_block(
+        &self,
+        block: &MaybeValidated<Arc<Block>>,
+        peer_id: &PeerId,
+    ) -> StateSyncBlockVerdict {
+        let block_hash = *block.hash();
+        match self.client.chain.verify_block_hash_and_signature(block) {
+            Ok(VerifyBlockHashAndSignatureResult::Correct) => {}
+            Ok(VerifyBlockHashAndSignatureResult::Incorrect) => {
+                byzantine_assert!(false);
+                tracing::error!(target: "client", ?block_hash, "block body hash or signature does not match the header during state sync");
+                self.client.ban_peer(peer_id.clone(), ReasonForBan::BadBlockHeader);
+                return StateSyncBlockVerdict::Drop;
+            }
+            Ok(VerifyBlockHashAndSignatureResult::CannotVerifyBecauseBlockIsOrphan) => {
+                tracing::debug!(target: "client", ?block_hash, "cannot verify block during state sync, the parent block is missing");
+                return StateSyncBlockVerdict::Drop;
+            }
+            Err(err) => {
+                tracing::error!(target: "client", ?err, ?block_hash, "failed to verify block during state sync");
+                return StateSyncBlockVerdict::Drop;
+            }
+        }
+        if let Err(err) = self.client.chain.validate_block(block) {
+            if err.is_bad_data() {
+                byzantine_assert!(false);
+                tracing::error!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
+            } else {
+                tracing::debug!(target: "client", ?err, ?block_hash, "could not validate block during state sync, will re-request");
+            }
+            return StateSyncBlockVerdict::Drop;
+        }
+        StateSyncBlockVerdict::Save
+    }
+
     /// Checks if the node is syncing its State and applies special logic in
     /// that case. A node usually ignores blocks that are too far ahead, but in
     /// case of a node syncing its state it is looking for specific blocks:
@@ -1896,7 +2091,7 @@ impl ClientActor {
     /// - Extra blocks before the prev block needed for incoming receipts
     ///
     /// Returns whether the node is syncing its state.
-    fn maybe_receive_state_sync_blocks(&mut self, block: Arc<Block>) -> bool {
+    fn maybe_receive_state_sync_blocks(&mut self, block: Arc<Block>, peer_id: &PeerId) -> bool {
         let SyncStatus::StateSync(StateSyncStatus { sync_hash, .. }) =
             self.client.sync_handler.sync_status
         else {
@@ -1910,60 +2105,48 @@ impl ClientActor {
         let block: MaybeValidated<Arc<Block>> = Arc::clone(&block).into();
         let block_hash = *block.hash();
 
-        // Notice that the blocks are saved differently:
-        // * save_orphan() for the sync hash block
-        // * save_block() for the prev block and all the extra blocks
-        //
-        // The sync hash block is saved to the orphan pool where it will
-        // wait to be processed after state sync is completed.
-        //
-        // The other blocks do not need to be processed and are saved
-        // directly to storage.
-
-        if block_hash == sync_hash {
-            // The first block of the new epoch.
-            if let Err(err) = self.client.chain.validate_block(&block) {
-                byzantine_assert!(false);
-                tracing::error!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
+        // Work out whether this is a block the node is looking for, and where it belongs,
+        // before verifying anything: a block the node is not looking for is ignored here just
+        // as it would be outside of state sync, so there is nothing to verify it against.
+        let destination = if block_hash == sync_hash {
+            // The sync hash block.
+            StateSyncBlockDestination::OrphanPool
+        } else if &block_hash == header.prev_hash() {
+            // The block before the sync hash block.
+            StateSyncBlockDestination::Storage
+        } else {
+            let extra_block_hashes =
+                self.client.chain.get_extra_sync_block_hashes(&header.prev_hash());
+            tracing::trace!(target: "sync", ?extra_block_hashes, "maybe_receive_state_sync_blocks: extra block hashes for state sync");
+            if !extra_block_hashes.contains(&block_hash) {
+                return true;
             }
-            tracing::debug!(target: "sync", block_hash=?block.hash(), "maybe_receive_state_sync_blocks - save sync hash block");
-            self.client.chain.save_orphan(block, Provenance::NONE, false);
+            StateSyncBlockDestination::StorageWithRefcount
+        };
+
+        if self.validate_state_sync_block(&block, peer_id) == StateSyncBlockVerdict::Drop {
             return true;
         }
 
-        if &block_hash == header.prev_hash() {
-            // The last block of the previous epoch.
-            if let Err(err) = self.client.chain.validate_block(&block) {
-                byzantine_assert!(false);
-                tracing::error!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
+        tracing::debug!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
+        match destination {
+            StateSyncBlockDestination::OrphanPool => {
+                self.client.chain.save_orphan(block, Provenance::NONE, false);
             }
-            tracing::debug!(target: "sync", block_hash=?block.hash(), "maybe_receive_state_sync_blocks - save prev hash block");
-            // Prev sync block will have its refcount increased later when processing sync block.
-            if let Err(err) = self.client.chain.save_block(block) {
-                tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
+            StateSyncBlockDestination::Storage => {
+                if let Err(err) = self.client.chain.save_block(block) {
+                    tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
+                }
             }
-            return true;
-        }
-
-        let extra_block_hashes = self.client.chain.get_extra_sync_block_hashes(&header.prev_hash());
-        tracing::trace!(target: "sync", ?extra_block_hashes, "maybe_receive_state_sync_blocks: extra block hashes for state sync");
-
-        if extra_block_hashes.contains(&block_hash) {
-            if let Err(err) = self.client.chain.validate_block(&block) {
-                byzantine_assert!(false);
-                tracing::error!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
+            StateSyncBlockDestination::StorageWithRefcount => {
+                if let Err(err) = self.client.chain.save_block(block) {
+                    tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
+                } else {
+                    let mut store_update = self.client.chain.mut_chain_store().store_update();
+                    store_update.inc_block_refcount(&block_hash).unwrap();
+                    store_update.commit().unwrap();
+                }
             }
-            // Extra blocks needed when there are missing chunks.
-            tracing::debug!(target: "sync", block_hash=?block.hash(), "maybe_receive_state_sync_blocks - save extra block");
-            if let Err(err) = self.client.chain.save_block(block) {
-                tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
-            } else {
-                // save_block() does not increase refcount, and for extra blocks we need to increase the refcount manually.
-                let mut store_update = self.client.chain.mut_chain_store().store_update();
-                store_update.inc_block_refcount(&block_hash).unwrap();
-                store_update.commit().unwrap();
-            }
-            return true;
         }
         true
     }
@@ -1972,7 +2155,6 @@ impl ClientActor {
     ///
     /// The parameter `height_selection` governs the produced blocks' heights and what base block
     /// height they are placed.
-    #[cfg(feature = "test_features")]
     pub fn adv_produce_blocks_on(
         &mut self,
         num_blocks: BlockHeight,
@@ -2036,11 +2218,7 @@ impl ClientActor {
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::Block { block: block.clone() },
             ));
-            let _ = self.client.start_process_block(
-                block.into(),
-                Provenance::PRODUCED,
-                Some(self.client.myself_sender.apply_chunks_done.clone()),
-            );
+            let _ = self.client.start_process_block(block.into(), Provenance::PRODUCED);
             blocks_produced += 1;
             if blocks_produced == num_blocks {
                 break;
@@ -2081,11 +2259,7 @@ impl Handler<SpanWrapped<ShardsManagerResponse>> for ClientActor {
                     tag_chunk_distribution = true,
                 )
                 .entered();
-                if let Err(err) = self.client.on_chunk_completed(
-                    partial_chunk,
-                    decoded_chunk,
-                    Some(self.client.myself_sender.apply_chunks_done.clone()),
-                ) {
+                if let Err(err) = self.client.on_chunk_completed(partial_chunk, decoded_chunk) {
                     tracing::error!(target: "client", ?err, "error processing completed chunk");
                 }
             }

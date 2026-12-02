@@ -18,57 +18,55 @@ use near_chain::{
     retrieve_headers,
 };
 use near_chain_configs::{ClientConfig, MutableValidatorSigner, ProtocolConfigView};
-use near_chain_primitives::error::EpochErrorResultToChainError;
+use near_chain_primitives::error::{EpochErrorResultToChainError, QueryError as RuntimeQueryError};
 use near_client_primitives::types::{
     Error, GetBlock, GetBlockError, GetBlockProof, GetBlockProofError, GetBlockProofResponse,
     GetBlockWithMerkleTree, GetChunkError, GetChunkExtraExists, GetExecutionOutcome,
     GetExecutionOutcomeError, GetExecutionOutcomesForBlock, GetGasPrice, GetGasPriceError,
-    GetMaintenanceWindows, GetMaintenanceWindowsError, GetNextLightClientBlockError,
-    GetProcessedReceiptIds, GetProcessedReceiptIdsError, GetProtocolConfig, GetProtocolConfigError,
-    GetReceipt, GetReceiptError, GetReceiptToTx, GetReceiptToTxError, GetReceiptToTxResponse,
+    GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
+    GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError,
+    GetLightClientStateProof, GetLightClientStateProofResponse, GetMaintenanceWindows,
+    GetMaintenanceWindowsError, GetNextLightClientBlockError, GetProcessedReceiptIds,
+    GetProcessedReceiptIdsError, GetProtocolConfig, GetProtocolConfigError, GetReceipt,
+    GetReceiptError, GetReceiptToTx, GetReceiptToTxError, GetReceiptToTxResponse,
     GetSplitStorageInfo, GetSplitStorageInfoError, GetStateChangesError,
     GetStateChangesWithCauseInBlock, GetStateChangesWithCauseInBlockForTrackedShards,
-    GetValidatorInfoError, Query, QueryError, TxStatus, TxStatusError,
+    GetValidatorInfoError, Query, QueryError, TxStatus, TxStatusError, TxStatusOutcome,
 };
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::{account_id_to_shard_id, shard_id_to_uid};
 use near_epoch_manager::shard_tracker::ShardTracker;
-use near_network::client::{
-    AnnounceAccountRequest, BlockHeadersRequest, BlockRequest, GetCurrentEpochHeight,
-    TxStatusRequest, TxStatusResponse,
-};
-use near_network::types::{
-    NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest, ReasonForBan,
-};
+use near_network::client::{BlockHeadersRequest, BlockRequest, TxStatusRequest, TxStatusResponse};
+use near_network::types::{NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest};
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::epoch_info::EpochInfo;
-use near_primitives::errors::EpochError;
+use near_primitives::errors::{EpochError, StorageError};
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::{PartialMerkleTree, merklize};
-use near_primitives::network::AnnounceAccount;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptOrigin, ReceiptToTxInfo};
 use near_primitives::shard_layout::{ShardLayout, ShardLayoutError};
 use near_primitives::sharding::ShardChunk;
+use near_primitives::state::PartialState;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::types::{
-    AccountId, BlockHeight, BlockId, BlockReference, EpochHeight, EpochId, EpochReference,
-    Finality, MaybeBlockId, ShardId, SyncCheckpoint, TransactionOrReceiptId,
-    ValidatorInfoIdentifier,
+    AccountId, BlockHeight, BlockId, BlockReference, ChunkExecutionRoots, EpochId, EpochReference,
+    Finality, MaybeBlockId, ShardId, SpiceChunkId, StoreValue, SyncCheckpoint,
+    TransactionOrReceiptId, ValidatorInfoIdentifier, sorted_chunk_execution_roots,
 };
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::version::ProtocolFeature;
 use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{
-    BlockView, ChunkView, EpochValidatorInfo, ExecutionOutcomeWithIdView, ExecutionStatusView,
-    FinalExecutionOutcomeView, FinalExecutionOutcomeViewEnum, FinalExecutionStatus, GasPriceView,
-    LightClientBlockView, MaintenanceWindowsView, QueryRequest, QueryResponse, ReceiptView,
-    SignedTransactionView, SplitStorageInfoView, StateChangesKindsView, StateChangesView,
-    TxExecutionStatus, TxStatusView,
+    BlockView, ChunkExecutionProofView, ChunkView, EpochValidatorInfo, ExecutionOutcomeWithIdView,
+    ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionOutcomeViewEnum, GasPriceView,
+    LightClientBlockLiteView, LightClientBlockView, MaintenanceWindowsView, QueryRequest,
+    QueryResponse, ReceiptView, SplitStorageInfoView, StateChangesKindsView, StateChangesView,
+    StateProofView, TxExecutionStatus, TxStatusView,
 };
 use near_store::adapter::StoreAdapter as _;
 use near_store::merkle_proof::MerkleProofAccess;
+use near_store::trie::AccessOptions;
 use near_store::{COLD_HEAD_KEY, DBCol, FINAL_HEAD_KEY, HEAD_KEY};
 use parking_lot::RwLock;
-use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -79,7 +77,9 @@ const QUERY_REQUEST_LIMIT: usize = 500;
 /// Waiting time between requests, in ms
 const REQUEST_WAIT_TIME: i64 = 1000;
 
-/// Request and response manager across all instances of ViewClientActor.
+/// Request and response manager shared by every ViewClientActor thread. All threads read one
+/// queue, so the thread that records a `TxStatusRequest` is not the one that handles its
+/// `TxStatusResponse`.
 pub struct ViewClientRequestManager {
     /// Transaction query that needs to be forwarded to other shards
     pub tx_status_requests: lru::LruCache<CryptoHash, Instant>,
@@ -125,6 +125,7 @@ impl ViewClientActor {
         adv: crate::adversarial::Controls,
         validator_signer: MutableValidatorSigner,
     ) -> MultithreadRuntimeHandle<ViewClientActor> {
+        let request_manager = Arc::new(RwLock::new(ViewClientRequestManager::new()));
         actor_system.spawn_multithread_actor(config.view_client_threads, move || {
             ViewClientActor::new(
                 clock.clone(),
@@ -136,6 +137,7 @@ impl ViewClientActor {
                 config.clone(),
                 adv.clone(),
                 validator_signer.clone(),
+                request_manager.clone(),
             )
             .unwrap()
         })
@@ -151,6 +153,7 @@ impl ViewClientActor {
         config: ClientConfig,
         adv: crate::adversarial::Controls,
         validator_signer: MutableValidatorSigner,
+        request_manager: Arc<RwLock<ViewClientRequestManager>>,
     ) -> Result<Self, Error> {
         // TODO: should we create shared ChainStore that is passed to both Client and ViewClient?
         let chain = Chain::new_for_view_client(
@@ -177,7 +180,7 @@ impl ViewClientActor {
             runtime,
             network_adapter,
             config,
-            request_manager: Arc::new(RwLock::new(ViewClientRequestManager::new())),
+            request_manager,
             spice_chain_reader,
         })
     }
@@ -321,6 +324,26 @@ impl ViewClientActor {
             self.epoch_manager.get_epoch_start_height(cur_block_info.hash())?
                 + self.epoch_manager.get_epoch_config(&epoch_id)?.epoch_length;
 
+        // An account that is not a validator of this epoch is never sampled as a block or
+        // chunk producer, so the whole remainder of the epoch is a single window.
+        let Some(&validator_id) = epoch_info.get_validator_id(&account_id) else {
+            let rest_of_epoch = head.height..next_epoch_start_height;
+            return Ok(if rest_of_epoch.is_empty() { vec![] } else { vec![rest_of_epoch] });
+        };
+
+        // Sampling only ever returns validators listed in the corresponding settlement, so an
+        // account missing from one can never be drawn from it and needs no sampling there.
+        let samples_as_block_producer =
+            epoch_info.block_producers_settlement().contains(&validator_id);
+        let chunk_producer_shard_ids: Vec<ShardId> = shard_ids
+            .iter()
+            .copied()
+            .filter(|&shard_id| {
+                let Ok(shard_index) = shard_layout.get_shard_index(shard_id) else { return false };
+                epoch_info.chunk_producers_settlement()[shard_index].contains(&validator_id)
+            })
+            .collect();
+
         let mut windows: MaintenanceWindowsView = Vec::new();
         let mut start_block_of_window: Option<BlockHeight> = None;
         let last_block_of_epoch = next_epoch_start_height - 1;
@@ -328,16 +351,14 @@ impl ViewClientActor {
         // This loop does not go beyond the current epoch so it is valid to use
         // the EpochInfo and ShardLayout from the current epoch.
         for block_height in head.height..next_epoch_start_height {
-            let bp = epoch_info.sample_block_producer(block_height);
-            let bp = epoch_info.get_validator(bp).account_id().clone();
-            let mut cps = shard_ids.iter().map(|&shard_id| {
-                let cp = epoch_info
-                    .sample_chunk_producer(&shard_layout, shard_id, block_height)
-                    .unwrap();
-                let cp = epoch_info.get_validator(cp).account_id().clone();
-                cp
+            let produces_block = samples_as_block_producer
+                && epoch_info.sample_block_producer(block_height) == validator_id;
+            let mut chunk_producers = chunk_producer_shard_ids.iter().map(|&shard_id| {
+                epoch_info.sample_chunk_producer(&shard_layout, shard_id, block_height).unwrap()
             });
-            if account_id != bp && !cps.any(|a| *a == account_id) {
+            if !produces_block
+                && !chunk_producers.any(|chunk_producer| chunk_producer == validator_id)
+            {
                 if let Some(start) = start_block_of_window {
                     if block_height == last_block_of_epoch {
                         windows.push(start..block_height + 1);
@@ -400,18 +421,9 @@ impl ViewClientActor {
         let chunk_extra =
             self.chain.get_chunk_extra(header.hash(), &shard_uid).map_err(|err| match err {
                 near_chain::near_chain_primitives::Error::DBNotFoundErr(_) => {
-                    // After ContinuousEpochSync is enabled, since block headers would be GC'd
-                    // there'll be no way for us to tell whether a block hash is GC'd or just unknown.
-                    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION)
-                        && self.is_block_gc(header.height())
-                    {
-                        QueryError::GarbageCollectedBlock {
-                            block_height: header.height(),
-                            block_hash: *header.hash(),
-                        }
-                    } else {
-                        QueryError::UnavailableShard { requested_shard_id: shard_id }
-                    }
+                    // Block headers may be GC'd, so there is no way to tell whether a block
+                    // hash is GC'd or just unknown.
+                    QueryError::UnavailableShard { requested_shard_id: shard_id }
                 }
                 near_chain::near_chain_primitives::Error::IOErr(error) => {
                     QueryError::InternalError { error_message: error.to_string() }
@@ -446,6 +458,18 @@ impl ViewClientActor {
                     block_height,
                     block_hash,
                 } => QueryError::UnknownAccount { requested_account_id, block_height, block_hash },
+                RuntimeQueryError::UninitializedAccount {
+                    requested_account_id,
+                    block_height,
+                    block_hash,
+                } => QueryError::UninitializedAccount {
+                    requested_account_id,
+                    block_height,
+                    block_hash,
+                },
+                RuntimeQueryError::InvalidStateInit { error, block_height, block_hash } => {
+                    QueryError::InvalidStateInit { error, block_height, block_hash }
+                }
                 near_chain::near_chain_primitives::error::QueryError::NoContractCode {
                     contract_account_id,
                     block_height,
@@ -461,6 +485,17 @@ impl ViewClientActor {
                     block_height,
                     block_hash,
                 } => QueryError::UnknownGasKey { public_key, block_height, block_hash },
+                near_chain::near_chain_primitives::error::QueryError::TooManyAccessKeys {
+                    requested_account_id,
+                    limit,
+                    block_height,
+                    block_hash,
+                } => QueryError::TooManyAccessKeys {
+                    requested_account_id,
+                    limit,
+                    block_height,
+                    block_hash,
+                },
                 near_chain::near_chain_primitives::error::QueryError::ContractExecutionError {
                     error_message,
                     error,
@@ -472,6 +507,12 @@ impl ViewClientActor {
                     block_height,
                     block_hash,
                 },
+                near_chain::near_chain_primitives::error::QueryError::ExternalCallRefused {
+                    error,
+                    logs,
+                    block_height,
+                    block_hash,
+                } => QueryError::ExternalCallRefused { error, logs, block_height, block_hash },
                 near_chain::near_chain_primitives::error::QueryError::TooLargeContractState {
                     requested_account_id,
                     block_height,
@@ -637,7 +678,7 @@ impl ViewClientActor {
         tx_hash: CryptoHash,
         signer_account_id: AccountId,
         fetch_receipt: bool,
-    ) -> Result<TxStatusView, TxStatusError> {
+    ) -> Result<TxStatusOutcome, TxStatusError> {
         {
             // TODO(telezhnaya): take into account `fetch_receipt()`
             // https://github.com/near/nearcore/issues/9545
@@ -645,12 +686,12 @@ impl ViewClientActor {
             if let Some(res) = request_manager.tx_status_response.pop(&tx_hash) {
                 request_manager.tx_status_requests.pop(&tx_hash);
                 let status = self.get_tx_execution_status(&res)?;
-                return Ok(TxStatusView {
-                    execution_outcome: Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcome(
-                        res,
-                    )),
+                let execution_outcome =
+                    Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcome(res));
+                return Ok(TxStatusOutcome::Observed(Box::new(TxStatusView {
+                    execution_outcome,
                     status,
-                });
+                })));
             }
         }
 
@@ -660,47 +701,30 @@ impl ViewClientActor {
                 .map_err(|err| TxStatusError::InternalError(err.to_string()))?;
         // Check if we are tracking this shard.
         if self.shard_tracker.cares_about_shard(&head.prev_block_hash, target_shard_id) {
-            match self.chain.get_partial_transaction_result(&tx_hash) {
-                Ok(tx_result) => {
+            match self.chain.chain_store().get_partial_transaction_result_option(&tx_hash) {
+                Ok(Some(tx_result)) => {
                     let status = self.get_tx_execution_status(&tx_result)?;
                     let res = if fetch_receipt {
-                        let final_result =
-                            self.chain.get_transaction_result_with_receipt(tx_result)?;
+                        let final_result = self
+                            .chain
+                            .chain_store()
+                            .get_transaction_result_with_receipt(tx_result)?;
                         FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(
                             final_result,
                         )
                     } else {
                         FinalExecutionOutcomeViewEnum::FinalExecutionOutcome(tx_result)
                     };
-                    Ok(TxStatusView { execution_outcome: Some(res), status })
+                    let tx_status_view = TxStatusView { execution_outcome: Some(res), status };
+                    Ok(TxStatusOutcome::Observed(Box::new(tx_status_view)))
                 }
-                Err(near_chain::Error::DBNotFoundErr(_)) => {
-                    if let Some(transaction) = self.chain.chain_store.get_transaction(&tx_hash) {
-                        let transaction =
-                            SignedTransactionView::from(Arc::unwrap_or_clone(transaction));
-                        if let Ok(tx_outcome) = self.chain.get_execution_outcome(&tx_hash) {
-                            let outcome = FinalExecutionOutcomeViewEnum::FinalExecutionOutcome(
-                                FinalExecutionOutcomeView {
-                                    status: FinalExecutionStatus::Started,
-                                    transaction,
-                                    transaction_outcome: tx_outcome.into(),
-                                    receipts_outcome: vec![],
-                                },
-                            );
-                            Ok(TxStatusView {
-                                execution_outcome: Some(outcome),
-                                status: TxExecutionStatus::Included,
-                            })
-                        } else {
-                            Ok(TxStatusView {
-                                execution_outcome: None,
-                                status: TxExecutionStatus::Included,
-                            })
-                        }
-                    } else {
-                        Err(TxStatusError::MissingTransaction(tx_hash))
-                    }
-                }
+                // The transaction is in the store (included) but has no execution outcome yet.
+                Ok(None) => Ok(TxStatusOutcome::Observed(Box::new(TxStatusView {
+                    execution_outcome: None,
+                    status: TxExecutionStatus::Included,
+                }))),
+                // The transaction is not in this node's store at all.
+                Err(near_chain::Error::DBNotFoundErr(_)) => Ok(TxStatusOutcome::NotObserved),
                 Err(err) => {
                     tracing::warn!(target: "client", ?err, "error trying to get transaction result");
                     Err(err.into())
@@ -729,7 +753,7 @@ impl ViewClientActor {
                     NetworkRequests::TxStatus(validator, signer_account_id, tx_hash),
                 ));
             }
-            Ok(TxStatusView { execution_outcome: None, status: TxExecutionStatus::None })
+            Ok(TxStatusOutcome::DoesNotTrackShard { shard_id: target_shard_id })
         }
     }
 
@@ -738,21 +762,6 @@ impl ViewClientActor {
         hashes: Vec<CryptoHash>,
     ) -> Result<Vec<Arc<BlockHeader>>, near_chain::Error> {
         retrieve_headers(self.chain.chain_store(), hashes, sync::header::MAX_BLOCK_HEADERS)
-    }
-
-    fn check_signature_account_announce(
-        &self,
-        announce_account: &AnnounceAccount,
-    ) -> Result<bool, Error> {
-        let announce_hash = announce_account.hash();
-        self.epoch_manager
-            .verify_validator_signature(
-                &announce_account.epoch_id,
-                &announce_account.account_id,
-                announce_hash.as_ref(),
-                &announce_account.signature,
-            )
-            .map_err(|e| e.into())
     }
 }
 
@@ -850,38 +859,57 @@ impl Handler<GetChunk, Result<ChunkView, GetChunkError>> for ViewClientActor {
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetChunk"]).start_timer();
 
-        let chunk = match msg {
+        let (chunk, height_included) = match msg {
             GetChunk::ChunkHash(chunk_hash) => {
-                let chunk = self.chain.get_chunk(&chunk_hash)?;
-                ShardChunk::clone(&chunk)
+                let chunk = ShardChunk::clone(&self.chain.get_chunk(&chunk_hash)?);
+                let height_included =
+                    self.chain.chain_store().get_external_call_height_included(&chunk)?;
+                (chunk, height_included)
             }
             GetChunk::BlockHash(block_hash, shard_id) => {
                 let block = self.chain.get_block(&block_hash)?;
-                get_chunk_from_block(&block, shard_id, &self.chain)?
+                let chunk = get_chunk_from_block(&block, shard_id, &self.chain)?;
+                let height_included = chunk.height_included();
+                (chunk, Some(height_included))
             }
             GetChunk::Height(height, shard_id) => {
                 let block = self.chain.get_block_by_height(height)?;
-                get_chunk_from_block(&block, shard_id, &self.chain)?
+                let chunk = get_chunk_from_block(&block, shard_id, &self.chain)?;
+                let height_included = chunk.height_included();
+                (chunk, Some(height_included))
             }
         };
 
         let chunk_inner = chunk.cloned_header().take_inner();
         let author = self
             .epoch_manager
-            .get_chunk_producer_info_db(chunk_inner.prev_block_hash(), chunk_inner.shard_id())
+            .get_chunk_producer_info_from_prev_block(
+                chunk_inner.prev_block_hash(),
+                chunk_inner.shard_id(),
+            )
             .map(|info| info.take_account_id())
             .into_chain_error()?;
 
-        Ok(ChunkView::from_author_chunk(author, chunk))
+        Ok(ChunkView::from_author_chunk(author, chunk, height_included))
     }
 }
 
-impl Handler<TxStatus, Result<TxStatusView, TxStatusError>> for ViewClientActor {
-    fn handle(&mut self, msg: TxStatus) -> Result<TxStatusView, TxStatusError> {
+impl Handler<TxStatus, Result<TxStatusOutcome, TxStatusError>> for ViewClientActor {
+    fn handle(&mut self, msg: TxStatus) -> Result<TxStatusOutcome, TxStatusError> {
         tracing::debug!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["TxStatus"]).start_timer();
-        self.get_tx_status(msg.tx_hash, msg.signer_account_id, msg.fetch_receipt)
+        let TxStatus { tx_hash, signer_account_id, fetch_receipt, external_call_sent_at } = msg;
+        let Some(sent_at) = external_call_sent_at else {
+            return self.get_tx_status(tx_hash, signer_account_id, fetch_receipt);
+        };
+        // `tx_hash` is the call's hash without its state init. The cache maps it to the inclusion
+        // that answers this send, and the outcome is stored under that inclusion's unique id.
+        match self.runtime.external_call_cache().answer_to_send(&tx_hash, sent_at) {
+            Some(unique_id) => self.get_tx_status(unique_id, signer_account_id, fetch_receipt),
+            // No answer yet. On a node without the call's shard this answers that it has none.
+            None => self.get_tx_status(tx_hash, signer_account_id, fetch_receipt),
+        }
     }
 }
 
@@ -1139,48 +1167,53 @@ impl Handler<GetExecutionOutcome, Result<GetExecutionOutcomeResponse, GetExecuti
                 (receipt_id, receiver_id)
             }
         };
-        match self.chain.get_execution_outcome(&id) {
+        match self.chain.chain_store().get_execution_outcome(&id) {
             Ok(outcome) => {
                 let mut outcome_proof = outcome;
                 let epoch_id =
                     *self.chain.get_block(&outcome_proof.block_hash)?.header().epoch_id();
-                let shard_layout =
-                    self.epoch_manager.get_shard_layout(&epoch_id).into_chain_error()?;
                 let target_shard_id =
                     account_id_to_shard_id(self.epoch_manager.as_ref(), &account_id, &epoch_id)
                         .into_chain_error()?;
-                let target_shard_index = shard_layout
-                    .get_shard_index(target_shard_id)
-                    .map_err(Into::into)
-                    .into_chain_error()?;
                 let res = self.chain.get_next_block_hash_with_new_chunk(
                     &outcome_proof.block_hash,
                     target_shard_id,
                 )?;
-                if let Some((h, target_shard_id)) = res {
-                    outcome_proof.block_hash = h;
-                    // Here we assume the number of shards is small so this reconstruction
-                    // should be fast
-                    let outcome_roots = self
-                        .chain
-                        .get_block(&h)?
-                        .chunks()
-                        .iter()
-                        .map(|header| *header.prev_outcome_root())
-                        .collect::<Vec<_>>();
-                    if target_shard_index >= outcome_roots.len() {
-                        return Err(GetExecutionOutcomeError::InconsistentState {
-                            number_or_shards: outcome_roots.len(),
-                            execution_outcome_shard_id: target_shard_id,
-                        });
-                    }
-                    Ok(GetExecutionOutcomeResponse {
-                        outcome_proof: outcome_proof.into(),
-                        outcome_root_proof: merklize(&outcome_roots).1[target_shard_index].clone(),
-                    })
-                } else {
-                    Err(GetExecutionOutcomeError::NotConfirmed { transaction_or_receipt_id: id })
+                let Some((confirming_block_hash, confirming_shard_id, confirming_shard_index)) =
+                    res
+                else {
+                    return Err(GetExecutionOutcomeError::NotConfirmed {
+                        transaction_or_receipt_id: id,
+                    });
+                };
+                outcome_proof.block_hash = confirming_block_hash;
+                let confirming_block = self.chain.get_block(&confirming_block_hash)?;
+                // Here we assume the number of shards is small so this reconstruction
+                // should be fast
+                let outcome_roots = confirming_block
+                    .chunks()
+                    .iter()
+                    .map(|header| *header.prev_outcome_root())
+                    .collect::<Vec<_>>();
+                let (outcome_root, outcome_root_paths) = merklize(&outcome_roots);
+                if &outcome_root != confirming_block.header().outcome_root() {
+                    return Err(GetExecutionOutcomeError::InternalError {
+                        error_message: "recomputed outcome root disagrees with the confirming \
+                                        block's committed root"
+                            .to_string(),
+                    });
                 }
+                let Some(outcome_root_proof) = outcome_root_paths.get(confirming_shard_index)
+                else {
+                    return Err(GetExecutionOutcomeError::InconsistentState {
+                        number_or_shards: outcome_roots.len(),
+                        execution_outcome_shard_id: confirming_shard_id,
+                    });
+                };
+                Ok(GetExecutionOutcomeResponse {
+                    outcome_proof: outcome_proof.into(),
+                    outcome_root_proof: outcome_root_proof.clone(),
+                })
             }
             Err(near_chain::Error::DBNotFoundErr(_)) => {
                 let head = self.chain.head()?;
@@ -1626,6 +1659,239 @@ impl Handler<GetBlockProof, Result<GetBlockProofResponse, GetBlockProofError>> f
     }
 }
 
+impl ViewClientActor {
+    /// Builds a light-client proof that a chunk's certified execution roots are
+    /// committed by the block certifying them, and that this block is in the
+    /// block merkle tree of a final `light_client_head`.
+    fn build_chunk_execution_proof(
+        &self,
+        chunk_id: &SpiceChunkId,
+        light_client_head: &CryptoHash,
+    ) -> Result<ChunkExecutionProofView, GetLightClientProofError> {
+        let Some(certifying_block_hash) =
+            self.runtime.store().chain_store().get_chunk_certifying_block(chunk_id)
+        else {
+            return Err(GetLightClientProofError::ChunkNotCertified { chunk_id: chunk_id.clone() });
+        };
+
+        let head_header = self.chain.get_block_header(light_client_head)?;
+        self.chain.check_blocks_final_and_canonical(&[BlockHeader::clone(&head_header)]).map_err(
+            |error| GetLightClientProofError::InternalError {
+                error_message: format!("light client head is not final and canonical: {error}"),
+            },
+        )?;
+
+        let certifying_block = self.chain.get_block(&certifying_block_hash)?;
+        let certifying_height = certifying_block.header().height();
+        let head_height = head_header.height();
+        // The head must be strictly after the certifying block: the block merkle
+        // proof recomputes the head's block_merkle_root from the certifying block,
+        // and that root commits only to blocks before the head.
+        if head_height <= certifying_height {
+            return Err(GetLightClientProofError::LightClientHeadTooOld {
+                chunk_id: chunk_id.clone(),
+                certifying_block_height: certifying_height,
+                head_height,
+            });
+        }
+
+        let leaves = sorted_chunk_execution_roots(
+            certifying_block.spice_core_statements().iter_execution_results(),
+        );
+        let Some(index) = leaves.iter().position(|leaf| leaf.chunk_id() == chunk_id) else {
+            return Err(GetLightClientProofError::ChunkNotCertified { chunk_id: chunk_id.clone() });
+        };
+        let (root, paths) = merklize(&leaves);
+        if Some(root) != certifying_block.header().chunk_execution_root() {
+            return Err(GetLightClientProofError::InternalError {
+                error_message:
+                    "recomputed chunk_execution_root disagrees with the certifying block's committed root"
+                        .to_string(),
+            });
+        }
+        let roots = leaves[index].clone();
+        let roots_proof = paths[index].clone();
+
+        let certifying_block_header_lite =
+            LightClientBlockLiteView::from(BlockHeader::clone(certifying_block.header()));
+        let certifying_block_proof =
+            self.chain.compute_past_block_proof_in_merkle_tree_of_later_block(
+                &certifying_block_hash,
+                light_client_head,
+            )?;
+
+        Ok(ChunkExecutionProofView {
+            roots,
+            roots_proof,
+            certifying_block_header_lite,
+            certifying_block_proof,
+        })
+    }
+
+    /// The shard that executes `account_id` in `block_hash`'s epoch, and whether this
+    /// node tracks it there.
+    fn account_shard_at_block(
+        &self,
+        account_id: &AccountId,
+        block_hash: &CryptoHash,
+    ) -> Result<(ShardId, bool), GetLightClientProofError> {
+        let header = self.chain.get_block_header(block_hash)?;
+        let shard_id =
+            account_id_to_shard_id(self.epoch_manager.as_ref(), account_id, header.epoch_id())
+                .into_chain_error()?;
+        let tracked = self
+            .shard_tracker
+            .cares_about_shard_checked(header.prev_hash(), shard_id)
+            .into_chain_error()?;
+        Ok((shard_id, tracked))
+    }
+}
+
+impl
+    Handler<
+        GetLightClientChunkExecutionProof,
+        Result<ChunkExecutionProofView, GetLightClientProofError>,
+    > for ViewClientActor
+{
+    fn handle(
+        &mut self,
+        msg: GetLightClientChunkExecutionProof,
+    ) -> Result<ChunkExecutionProofView, GetLightClientProofError> {
+        tracing::debug!(target: "client", ?msg);
+        let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
+            .with_label_values(&["GetLightClientChunkExecutionProof"])
+            .start_timer();
+        self.build_chunk_execution_proof(&msg.chunk_id, &msg.light_client_head)
+    }
+}
+
+impl
+    Handler<
+        GetLightClientExecutionOutcomeProof,
+        Result<GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError>,
+    > for ViewClientActor
+{
+    fn handle(
+        &mut self,
+        msg: GetLightClientExecutionOutcomeProof,
+    ) -> Result<GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError> {
+        tracing::debug!(target: "client", ?msg);
+        let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
+            .with_label_values(&["GetLightClientExecutionOutcomeProof"])
+            .start_timer();
+        let (id, account_id) = match msg.id {
+            TransactionOrReceiptId::Transaction { transaction_hash, sender_id } => {
+                (transaction_hash, sender_id)
+            }
+            TransactionOrReceiptId::Receipt { receipt_id, receiver_id } => {
+                (receipt_id, receiver_id)
+            }
+        };
+        let outcome = match self.chain.chain_store().get_execution_outcome(&id) {
+            Ok(outcome) => outcome,
+            Err(near_chain::Error::DBNotFoundErr(_)) => {
+                let (shard_id, tracked) =
+                    self.account_shard_at_block(&account_id, &msg.light_client_head)?;
+                if !tracked {
+                    return Err(GetLightClientProofError::UnavailableShard {
+                        transaction_or_receipt_id: id,
+                        shard_id,
+                    });
+                }
+                return Err(GetLightClientProofError::UnknownTransactionOrReceipt {
+                    transaction_or_receipt_id: id,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let block_hash = outcome.block_hash;
+        let epoch_id = *self.chain.get_block_header(&block_hash)?.epoch_id();
+        // The executor, not the account named in the request, decides which shard ran
+        // this outcome. An unverified request hint would name a chunk whose outcome_root
+        // does not commit the outcome.
+        let executor_id = &outcome.outcome_with_id.outcome.executor_id;
+        let shard_id = account_id_to_shard_id(self.epoch_manager.as_ref(), executor_id, &epoch_id)
+            .into_chain_error()?;
+        let chunk_id = SpiceChunkId { block_hash, shard_id };
+        let chunk_execution_proof =
+            self.build_chunk_execution_proof(&chunk_id, &msg.light_client_head)?;
+        Ok(GetLightClientExecutionOutcomeProofResponse {
+            chunk_execution_proof,
+            outcome_proof: outcome.into(),
+        })
+    }
+}
+
+impl
+    Handler<
+        GetLightClientStateProof,
+        Result<GetLightClientStateProofResponse, GetLightClientProofError>,
+    > for ViewClientActor
+{
+    fn handle(
+        &mut self,
+        msg: GetLightClientStateProof,
+    ) -> Result<GetLightClientStateProofResponse, GetLightClientProofError> {
+        tracing::debug!(target: "client", ?msg);
+        let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
+            .with_label_values(&["GetLightClientStateProof"])
+            .start_timer();
+        let shard_id = msg.chunk_id.shard_id;
+        let chunk_block_header = self.chain.get_block_header(&msg.chunk_id.block_hash)?;
+        if !self
+            .shard_tracker
+            .cares_about_shard_checked(chunk_block_header.prev_hash(), shard_id)
+            .into_chain_error()?
+        {
+            return Err(GetLightClientProofError::ShardNotTracked { shard_id });
+        }
+        // Without this the server would answer an absent value for a target that lives in
+        // another shard, and that absence proof verifies against this chunk's state_root.
+        let account_shard_id = account_id_to_shard_id(
+            self.epoch_manager.as_ref(),
+            msg.target.account_id(),
+            chunk_block_header.epoch_id(),
+        )
+        .into_chain_error()?;
+        if account_shard_id != shard_id {
+            return Err(GetLightClientProofError::TargetShardMismatch {
+                account_id: msg.target.account_id().clone(),
+                account_shard_id,
+                requested_shard_id: shard_id,
+            });
+        }
+        let shard_uid =
+            shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, chunk_block_header.epoch_id())
+                .into_chain_error()?;
+
+        let chunk_execution_proof =
+            self.build_chunk_execution_proof(&msg.chunk_id, &msg.light_client_head)?;
+        let ChunkExecutionRoots::V1(roots) = &chunk_execution_proof.roots;
+        let state_root = roots.state_root;
+
+        let trie = self
+            .runtime
+            .get_tries()
+            .get_view_trie_for_shard(shard_uid, state_root)
+            .recording_reads_new_recorder();
+        let trie_key = msg.target.to_trie_key().to_vec();
+        let value = trie.get(&trie_key, AccessOptions::DEFAULT).map_err(|error| match error {
+            StorageError::MissingTrieValue(_) => {
+                GetLightClientProofError::StateNotAvailable { chunk_id: msg.chunk_id.clone() }
+            }
+            error => GetLightClientProofError::InternalError { error_message: error.to_string() },
+        })?;
+        let Some(partial_storage) = trie.recorded_storage() else {
+            return Err(GetLightClientProofError::InternalError {
+                error_message: "trie did not record a state proof".to_string(),
+            });
+        };
+        let PartialState::TrieValues(nodes) = partial_storage.nodes;
+        let state_proof = StateProofView { value: value.map(StoreValue::from), nodes };
+        Ok(GetLightClientStateProofResponse { chunk_execution_proof, state_proof })
+    }
+}
+
 impl Handler<GetProtocolConfig, Result<ProtocolConfigView, GetProtocolConfigError>>
     for ViewClientActor
 {
@@ -1648,19 +1914,16 @@ impl Handler<GetProtocolConfig, Result<ProtocolConfigView, GetProtocolConfigErro
     }
 }
 
-#[cfg(feature = "test_features")]
 use crate::NetworkAdversarialMessage;
 use near_async::ActorSystem;
 use near_async::multithread::MultithreadRuntimeHandle;
 
-#[cfg(feature = "test_features")]
 impl Handler<NetworkAdversarialMessage> for ViewClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) {
         Handler::<NetworkAdversarialMessage, Option<u64>>::handle(self, msg);
     }
 }
 
-#[cfg(feature = "test_features")]
 impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) -> Option<u64> {
         tracing::debug!(target: "client", ?msg);
@@ -1670,7 +1933,6 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
         match msg {
             NetworkAdversarialMessage::AdvDisableDoomslug => {
                 tracing::info!(target: "adversary", "turning doomslug off");
-                self.adv.set_disable_doomslug(true);
             }
             NetworkAdversarialMessage::AdvDisableHeaderSync => {
                 tracing::info!(target: "adversary", "blocking header sync");
@@ -1697,13 +1959,14 @@ impl Handler<TxStatusRequest, Option<Box<FinalExecutionOutcomeView>>> for ViewCl
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["TxStatusRequest"]).start_timer();
         let TxStatusRequest { tx_hash, signer_account_id } = msg;
-        if let Ok(Some(result)) =
-            self.get_tx_status(tx_hash, signer_account_id, false).map(|s| s.execution_outcome)
-        {
-            Some(Box::new(result.into_outcome()))
-        } else {
-            None
-        }
+        let tx_status = self.get_tx_status(tx_hash, signer_account_id, false);
+        let Ok(TxStatusOutcome::Observed(view)) = tx_status else {
+            return None;
+        };
+        let Some(result) = view.execution_outcome else {
+            return None;
+        };
+        Some(Box::new(result.into_outcome()))
     }
 }
 
@@ -1712,7 +1975,7 @@ impl Handler<TxStatusResponse> for ViewClientActor {
         let TxStatusResponse(tx_result) = msg;
         tracing::debug!(
             target: "client",
-            tx_hash = %tx_result.transaction.hash, status = ?tx_result.status,
+            tx_hash = %tx_result.transaction.id(), status = ?tx_result.status,
             tx_outcome_status = ?tx_result.transaction_outcome.outcome.status,
             num_receipt_outcomes = tx_result.receipts_outcome.len(),
             "receive tx status response"
@@ -1753,62 +2016,6 @@ impl Handler<BlockHeadersRequest, Option<Vec<Arc<BlockHeader>>>> for ViewClientA
         } else {
             None
         }
-    }
-}
-
-impl Handler<AnnounceAccountRequest, Result<Vec<AnnounceAccount>, ReasonForBan>>
-    for ViewClientActor
-{
-    fn handle(
-        &mut self,
-        msg: AnnounceAccountRequest,
-    ) -> Result<Vec<AnnounceAccount>, ReasonForBan> {
-        tracing::debug!(target: "client", ?msg);
-        let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
-            .with_label_values(&["AnnounceAccountRequest"])
-            .start_timer();
-        let AnnounceAccountRequest(announce_accounts) = msg;
-
-        let mut filtered_announce_accounts = Vec::new();
-
-        for (announce_account, last_epoch) in announce_accounts {
-            // Keep the announcement if it is newer than the last announcement from
-            // the same account.
-            if let Some(last_epoch) = last_epoch {
-                match self.epoch_manager.compare_epoch_id(&announce_account.epoch_id, &last_epoch) {
-                    Ok(Ordering::Greater) => {}
-                    _ => continue,
-                }
-            }
-
-            match self.check_signature_account_announce(&announce_account) {
-                Ok(true) => {
-                    filtered_announce_accounts.push(announce_account);
-                }
-                // TODO(gprusak): Here we ban for broadcasting accounts which have been slashed
-                // according to BlockInfo for the current chain tip. It is unfair,
-                // given that peers do not have perfectly synchronized heads:
-                // - AFAIU each block can introduce a slashed account, so the announcement
-                //   could be OK at the moment that peer has sent it out.
-                // - the current epoch_id is not related to announce_account.epoch_id,
-                //   so it carry a perfectly valid (outdated) information.
-                Ok(false) => {
-                    return Err(ReasonForBan::InvalidSignature);
-                }
-                // Filter out this account. This covers both good reasons to ban the peer:
-                // - signature didn't match the data and public_key.
-                // - account is not a validator for the given epoch
-                // and cases when we were just unable to validate the data (so we shouldn't
-                // ban), for example when the node is not aware of the public key for the given
-                // (account_id,epoch_id) pair.
-                // We currently do NOT ban the peer for either.
-                // TODO(gprusak): consider whether we should change that.
-                Err(err) => {
-                    tracing::debug!(target: "view_client", ?err, "failed to validate account announce signature");
-                }
-            }
-        }
-        Ok(filtered_announce_accounts)
     }
 }
 
@@ -1857,15 +2064,6 @@ impl Handler<GetSplitStorageInfo, Result<SplitStorageInfoView, GetSplitStorageIn
             cold_head_height: cold_head.map(|tip| tip.height),
             hot_db_kind,
         })
-    }
-}
-
-impl Handler<GetCurrentEpochHeight, Option<EpochHeight>> for ViewClientActor {
-    fn handle(&mut self, _: GetCurrentEpochHeight) -> Option<EpochHeight> {
-        let Ok(tip) = self.chain.head() else {
-            return None;
-        };
-        self.epoch_manager.get_epoch_info(&tip.epoch_id).map(|info| info.epoch_height()).ok()
     }
 }
 

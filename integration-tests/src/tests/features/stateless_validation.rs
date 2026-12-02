@@ -27,9 +27,9 @@ use near_primitives::version::{PROTOCOL_VERSION, ProtocolVersion};
 use near_primitives::views::FinalExecutionStatus;
 use near_primitives_core::account::{AccessKey, Account};
 use near_primitives_core::types::{AccountId, NumSeats};
+use near_runtime::config::total_prepaid_gas;
 use near_store::test_utils::create_test_store;
-use near_wallet_contract::{wallet_contract, wallet_contract_magic_bytes};
-use node_runtime::config::total_prepaid_gas;
+use near_test_contracts::wallet_contract::legacy_localnet;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{HashMap, HashSet};
@@ -207,7 +207,7 @@ fn run_chunk_validation_test(
     // state witness against non-trivial recorded storage is checked.
     let mut has_executed_txs = false;
     for tx_hash in tx_hashes {
-        let outcome = env.clients[0].chain.get_final_transaction_result(&tx_hash);
+        let outcome = env.get_final_transaction_result(&tx_hash);
         if let Ok(outcome) = outcome {
             if let FinalExecutionStatus::SuccessValue(_) = outcome.status {
                 has_executed_txs = true;
@@ -352,7 +352,12 @@ fn test_chunk_state_witness_bad_shard_id() {
     // Create a dummy ChunkStateWitness with an invalid shard_id
     let previous_block = env.clients[0].chain.head().unwrap().prev_block_hash;
     let invalid_shard_id = ShardId::new(1000000000);
-    let witness = ChunkStateWitness::new_dummy(upper_height, invalid_shard_id, previous_block);
+    let witness = ChunkStateWitness::new_dummy(
+        upper_height,
+        invalid_shard_id,
+        previous_block,
+        PROTOCOL_VERSION,
+    );
     let witness_size = borsh::object_length(&witness).unwrap();
 
     // Test chunk validation actor rejects witness with invalid shard ID
@@ -391,32 +396,23 @@ fn test_eth_implicit_accounts() {
         .nightshade_runtimes(&genesis)
         .build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
-    let chain_id = &genesis.config.chain_id;
     let signer = create_user_test_signer(AccountIdRef::new("test2").unwrap());
 
-    // Deploy global contract if the feature is enabled.
-    let uses_global_contract =
-        ProtocolFeature::EthImplicitGlobalContract.enabled(genesis.config.protocol_version);
+    // Deploy the wallet contract as a global contract for ETH implicit accounts.
     let mut next_nonce = 1;
-    if uses_global_contract {
-        let magic_bytes = wallet_contract_magic_bytes(chain_id);
-        let wallet_code = wallet_contract(*magic_bytes.hash()).unwrap();
-        let deploy_tx = SignedTransaction::deploy_global_contract(
-            next_nonce,
-            signer.get_account_id(),
-            wallet_code.code().to_vec(),
-            &signer.clone().into(),
-            *genesis_block.hash(),
-            GlobalContractDeployMode::CodeHash,
-        );
-        next_nonce += 1;
-        assert_eq!(
-            env.rpc_handlers[0].process_tx(deploy_tx, false, false),
-            ProcessTxResponse::ValidTx
-        );
-        for _ in 0..5 {
-            produce_block(&mut env);
-        }
+    let wallet_code = legacy_localnet();
+    let deploy_tx = SignedTransaction::deploy_global_contract(
+        next_nonce,
+        signer.get_account_id(),
+        wallet_code.to_vec(),
+        &signer.clone().into(),
+        *genesis_block.hash(),
+        GlobalContractDeployMode::CodeHash,
+    );
+    next_nonce += 1;
+    assert_eq!(env.rpc_handlers[0].process_tx(deploy_tx, false, false), ProcessTxResponse::ValidTx);
+    for _ in 0..5 {
+        produce_block(&mut env);
     }
 
     // 1. Create two eth-implicit accounts

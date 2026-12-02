@@ -1,5 +1,7 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
@@ -188,17 +190,22 @@ pub(crate) fn test_protocol_upgrade(
         }
     }
     assert_eq!(&*observed_missing_chunks.borrow(), &expected_missing_chunks);
+
+    if cfg!(feature = "protocol_feature_spice") {
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
+    }
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_no_missing_chunks() {
     test_protocol_upgrade(PROTOCOL_VERSION - 1, PROTOCOL_VERSION, HashMap::new());
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunk_one() {
     test_protocol_upgrade(
@@ -209,7 +216,9 @@ fn slow_test_protocol_upgrade_with_missing_chunk_one() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunks_two() {
     test_protocol_upgrade(
@@ -223,8 +232,13 @@ fn slow_test_protocol_upgrade_with_missing_chunks_two() {
 /// There was a bug which caused `test_protocol_upgrade` to always upgrade to `PROTOCOL_VERSION`,
 /// this test ensures that the bug is fixed and it upgrades to the desired version, not the latest one.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_not_latest() {
     test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION - 1, HashMap::new());
+}
+
+/// Test protocol upgrade that skips a version, jumping straight from
+/// `PROTOCOL_VERSION - 2` to `PROTOCOL_VERSION` in a single epoch transition.
+#[test]
+fn slow_test_protocol_upgrade_skip_version() {
+    test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION, HashMap::new());
 }

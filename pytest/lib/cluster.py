@@ -33,7 +33,6 @@ from configured_logger import logger
 from key import Key
 import state_sync_lib
 
-# cspell:ignore nretry pmap preemptible proxify uefi useragent
 os.environ["ADVERSARY_CONSENT"] = "1"
 
 remote_nodes = []
@@ -313,6 +312,16 @@ class BaseNode(object):
         return BlockId(height=sync_info['latest_block_height'],
                        hash=sync_info['latest_block_hash'])
 
+    def get_final_block_id(self, **kw) -> BlockId:
+        """
+        Get the hash and height of the latest final block.
+        Prefer this over `.get_latest_block()` as the base block of a
+        transaction: the latest block may not have reached the node that the
+        transaction is forwarded to, which drops it as expired.
+        """
+        return BlockId.from_header(
+            self.get_final_block(**kw)['result']['header'])
+
     def get_all_heights(self):
 
         # Helper function to check if the block response is a "block not found" error.
@@ -416,8 +425,11 @@ class BaseNode(object):
             time.sleep(0.2)
 
     def get_nonce_for_pk(self, acc, pk, finality='optimistic'):
-        for access_key in self.get_access_key_list(acc,
-                                                   finality)['result']['keys']:
+        resp = self.get_access_key_list(acc, finality)
+        error_name = resp.get('error', {}).get('cause', {}).get('name')
+        if error_name in ('UNKNOWN_ACCOUNT', 'UNINITIALIZED_ACCOUNT'):
+            return None
+        for access_key in resp['result']['keys']:
             if access_key['public_key'] == pk:
                 return access_key['access_key']['nonce']
         return None
@@ -429,7 +441,7 @@ class BaseNode(object):
         return self.json_rpc('block', {'block_id': block_height}, **kwargs)
 
     def get_final_block(self, **kwargs):
-        return self.get_block_by_finality('final')
+        return self.get_block_by_finality('final', **kwargs)
 
     def get_block_by_finality(self, finality, **kwargs):
         assert finality in ('final', 'optimistic'), \
@@ -470,10 +482,18 @@ class BaseNode(object):
     # node's default polling_timeout. It's done this way to differentiate
     # between the case when the transaction is not found on the node and when
     # the node is dead or not responding.
-    def get_tx(self, tx_hash, tx_recipient_id, timeout=15):
+    def get_tx(self,
+               tx_hash,
+               sender_account_id,
+               timeout=15,
+               wait_until='EXECUTED_OPTIMISTIC'):
         return self.json_rpc(
             'tx',
-            [tx_hash, tx_recipient_id],
+            {
+                'tx_hash': tx_hash,
+                'sender_account_id': sender_account_id,
+                'wait_until': wait_until,
+            },
             timeout=timeout,
             max_retries=0,
         )
@@ -565,7 +585,9 @@ class LocalNode(BaseNode):
         self.change_config({
             'network': {
                 'addr': f'0.0.0.0:{port}',
-                'blacklist': list(blacklist)
+                'blacklist': list(blacklist),
+                'public_addrs': [self._public_addr()],
+                'allow_private_ip_in_public_addrs': True,
             },
             'rpc': {
                 'addr': f'0.0.0.0:{rpc_port}',
@@ -582,6 +604,10 @@ class LocalNode(BaseNode):
 
     def addr(self):
         return ("127.0.0.1", self.port)
+
+    def _public_addr(self) -> str:
+        host, port = self.addr()
+        return f'{self.node_key.pk}@{host}:{port}'
 
     def rpc_addr(self):
         return ("127.0.0.1", self.rpc_port)
@@ -687,6 +713,7 @@ class LocalNode(BaseNode):
         self.node_key = new_key
         with open(os.path.join(self.node_dir, "node_key.json"), 'w+') as f:
             json.dump(new_key.to_json(), f)
+        self.change_config({'network': {'public_addrs': [self._public_addr()]}})
 
     def cleanup(self):
         if self.cleaned:
@@ -1053,10 +1080,10 @@ def init_cluster(
 
     logger.info("Search for stdout and stderr in %s" % node_dirs)
 
-    # if extra_state_dumper is True, we added 1 to num_observers above and we will enable
-    # state dumping to a local tmp dir on the last node in node_dirs. The other nodes will have their
-    # state_sync configs point to this tmp dir
-    # TODO: remove this extra_state_dumper option when centralized state sync is no longer used
+    # if extra_state_dumper is True, we added 1 to num_observers above and we
+    # designate the last node in node_dirs as a state-part server: it tracks all
+    # shards and takes state snapshots so the other nodes can sync state from it
+    # over the peer-to-peer network.
     if extra_state_dumper:
         (node_config_dump,
          node_config_sync) = state_sync_lib.get_state_sync_configs_pair(
@@ -1171,8 +1198,7 @@ def apply_config_changes(node_dir: str,
         'consensus.min_block_production_delay',
         'consensus.max_block_production_delay',
         'consensus.max_block_wait_delay',
-        'consensus.state_sync_external_timeout',
-        'consensus.state_sync_external_backoff',
+        'consensus.block_request_timeout',
         'consensus.state_sync_p2p_timeout',
         'expected_shutdown',
         'log_summary_period',
@@ -1182,7 +1208,6 @@ def apply_config_changes(node_dir: str,
         'save_tx_outcomes',
         'split_storage',
         'state_sync',
-        'store.state_snapshot_config.state_snapshot_type',
         'tracked_shard_schedule',
         'tracked_shards_config.Schedule',
         'tracked_shards_config.ShadowValidator',

@@ -8,7 +8,7 @@ use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptSource}
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk, ShardChunk, StateSyncInfo};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey};
-use near_primitives::transaction::{ExecutionOutcomeWithProof, SignedTransaction};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, EpochId, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
@@ -373,7 +373,7 @@ pub(crate) fn chunk_tx_exists(
     for tx in shard_chunk.to_transactions() {
         let tx_hash = tx.get_hash();
         unwrap_or_err_db!(
-            sv.store.get_ser::<SignedTransaction>(DBCol::Transactions, tx_hash.as_ref()),
+            sv.store.get_ser::<TransactionEnvelope>(DBCol::Transactions, tx_hash.as_ref()),
             "Can't get Tx from storage for Tx Hash {:?}",
             tx_hash
         );
@@ -594,13 +594,7 @@ pub(crate) fn trie_changes_chunk_extra_exists(
     }
     // 4) Trie should exist for `shard_uid` and the root
     let trie = sv.runtime.get_tries().get_trie_for_shard(*shard_uid, new_root);
-    let trie_iterator = unwrap_or_err!(
-        trie.disk_iter(),
-        "Trie Node Missing for shard {:?} root {:?}",
-        shard_uid,
-        new_root
-    );
-    for item in trie_iterator {
+    for item in trie.disk_iter() {
         unwrap_or_err!(item, "Error iterating Trie {:?} {:?}", shard_uid, new_root);
     }
 
@@ -900,7 +894,7 @@ pub(crate) fn state_part_header_exists(
     key: &StatePartKey,
     _part: &[u8],
 ) -> Result<(), StoreValidatorError> {
-    let StatePartKey(block_hash, shard_id, part_id) = *key;
+    let StatePartKey(block_hash, shard_id, part_idx) = *key;
     let state_header_key = unwrap_or_err!(
         borsh::to_vec(&StateHeaderKey(shard_id, block_hash)),
         "Can't serialize StateHeaderKey"
@@ -910,8 +904,8 @@ pub(crate) fn state_part_header_exists(
         "Can't get StateHeaderKey from DB"
     );
     let num_parts = header.num_state_parts();
-    if part_id >= num_parts {
-        err!("Invalid part_id {:?}, num_parts {:?}", part_id, num_parts)
+    if part_idx >= num_parts {
+        err!("Invalid part_idx {:?}, num_parts {:?}", part_idx, num_parts)
     }
     Ok(())
 }

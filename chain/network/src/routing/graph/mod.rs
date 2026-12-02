@@ -5,19 +5,30 @@ use crate::routing::routing_table_view::RoutingTableView;
 use crate::stats::metrics;
 use ::time::ext::InstantExt as _;
 use arc_swap::ArcSwap;
-use near_async::messaging::{Actor, CanSendAsync, Handler};
-use near_async::multithread::MultithreadRuntimeHandle;
+use near_async::time;
 use near_async::time::Clock;
-use near_async::{new_owned_multithread_actor, time};
 use near_primitives::network::PeerId;
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
 
 // TODO: make it opaque, so that the key.0 < key.1 invariant is protected.
 type EdgeKey = (PeerId, PeerId);
+
+/// Clock-skew tolerance for accepting edges with nonces in the future. Edges with nonces
+/// further ahead than this are rejected to prevent attackers from setting far-future
+/// timestamps to bypass the past-only `PRUNE_EDGES_AFTER` window.
+///
+/// This is distinct from, and stricter than, `EDGE_NONCE_MAX_TIME_DELTA` (20 min): that
+/// constant guards the nonce of the *local* node's own partial edges during handshake
+/// (`routing::edge::verify_nonce`) and is a symmetric past/future bound. This one applies
+/// to *all* propagated edges in the graph, where the past direction is already covered by
+/// the `PRUNE_EDGES_AFTER` window, so only the future direction needs bounding — and we
+/// keep that bound tight, just enough to absorb realistic clock skew between peers.
+const EDGE_NONCE_FUTURE_TOLERANCE: time::Duration = time::Duration::minutes(5);
 pub type NextHopTable = HashMap<PeerId, Vec<PeerId>>;
 pub type DistanceTable = HashMap<PeerId, u32>;
 
@@ -33,7 +44,7 @@ pub struct GraphConfig {
 
 #[derive(Default)]
 pub struct GraphSnapshot {
-    pub edges: im::HashMap<EdgeKey, Edge>,
+    pub edges: imbl::HashMap<EdgeKey, Edge>,
     pub local_edges: HashMap<PeerId, Edge>,
     pub next_hops: Arc<NextHopTable>,
     pub distances: Arc<DistanceTable>,
@@ -47,7 +58,7 @@ struct Inner {
     /// Nodes are Peers and edges are active connections.
     graph: bfs::Graph,
 
-    edges: im::HashMap<EdgeKey, Edge>,
+    edges: imbl::HashMap<EdgeKey, Edge>,
     /// Last time a peer was reachable.
     peer_reachable_at: HashMap<PeerId, time::Instant>,
     /// Maps each edge key to the remote peer that first introduced it.
@@ -56,8 +67,8 @@ struct Inner {
     source_edge_count: HashMap<PeerId, usize>,
 }
 
-fn has(set: &im::HashMap<EdgeKey, Edge>, edge: &Edge) -> bool {
-    set.get(&edge.key()).is_some_and(|x| x.nonce() >= edge.nonce())
+fn has(set: &imbl::HashMap<EdgeKey, Edge>, edge: &Edge) -> bool {
+    set.get(edge.key()).is_some_and(|x| x.nonce() >= edge.nonce())
 }
 
 impl Inner {
@@ -149,27 +160,18 @@ impl Inner {
     /// Prunes peers unreachable since <unreachable_since> (and their adjacent edges)
     /// from the in-mem graph.
     fn prune_unreachable_peers(&mut self, unreachable_since: time::Instant) {
-        // Select peers to prune.
+        self.peer_reachable_at.retain(|_, reachable_at| *reachable_at >= unreachable_since);
+
         let mut peers = HashSet::new();
         for k in self.edges.keys() {
             for peer_id in [&k.0, &k.1] {
-                if self
-                    .peer_reachable_at
-                    .get(peer_id)
-                    .map(|t| t < &unreachable_since)
-                    .unwrap_or(true)
-                {
+                if !self.peer_reachable_at.contains_key(peer_id) {
                     peers.insert(peer_id.clone());
                 }
             }
         }
         if peers.is_empty() {
             return;
-        }
-
-        // Prune peers from peer_reachable_at.
-        for peer_id in &peers {
-            self.peer_reachable_at.remove(&peer_id);
         }
 
         // Prune edges from graph.
@@ -214,6 +216,19 @@ impl Inner {
             if let Some(prune_edges_after) = self.config.prune_edges_after {
                 // Don't add edges that are older than the limit.
                 if e.is_edge_older_than(now - prune_edges_after) {
+                    return false;
+                }
+            }
+
+            // Reject edges with nonces too far in the future. Otherwise an attacker can set
+            // nonces years ahead to bypass the past-only prune window above. A nonce that
+            // doesn't map to a valid timestamp is rejected as well: `is_edge_older_than`
+            // treats such an edge as not-old, so it would never be pruned, granting the
+            // attacker the very immunity this check is meant to deny.
+            match Edge::nonce_to_utc(e.nonce()) {
+                Ok(nonce_time) if nonce_time <= now + EDGE_NONCE_FUTURE_TOLERANCE => {}
+                _ => {
+                    metrics::EDGE_DROPPED.inc();
                     return false;
                 }
             }
@@ -344,31 +359,25 @@ pub(crate) struct Graph {
     snapshot: ArcSwap<GraphSnapshot>,
     unreliable_peers: ArcSwap<HashSet<PeerId>>,
     pub routing_table: RoutingTableView,
-    updater: MultithreadRuntimeHandle<GraphActor>,
+    inner: Mutex<Inner>,
+    clock: Clock,
 }
 
 impl Graph {
     pub fn new(clock: Clock, config: GraphConfig) -> Arc<Self> {
-        Arc::new_cyclic(|weak| {
-            let weak = weak.clone();
-            let updater = new_owned_multithread_actor(1, move || GraphActor {
-                clock: clock.clone(),
-                graph: weak.clone(),
-                inner: Inner {
-                    graph: bfs::Graph::new(config.node_id.clone(), config.max_graph_peers),
-                    config: config.clone(),
-                    edges: Default::default(),
-                    peer_reachable_at: HashMap::new(),
-                    edge_source: HashMap::new(),
-                    source_edge_count: HashMap::new(),
-                },
-            });
-            Self {
-                routing_table: RoutingTableView::new(),
-                unreliable_peers: ArcSwap::default(),
-                snapshot: ArcSwap::default(),
-                updater,
-            }
+        Arc::new(Self {
+            routing_table: RoutingTableView::new(),
+            unreliable_peers: ArcSwap::default(),
+            snapshot: ArcSwap::default(),
+            inner: Mutex::new(Inner {
+                graph: bfs::Graph::new(config.node_id.clone(), config.max_graph_peers),
+                config,
+                edges: Default::default(),
+                peer_reachable_at: HashMap::new(),
+                edge_source: HashMap::new(),
+                source_edge_count: HashMap::new(),
+            }),
+            clock,
         })
     }
 
@@ -395,37 +404,19 @@ impl Graph {
     /// node. The node would then validate all the edges every time, then reject the whole set
     /// because just the last edge was invalid. Instead, we accept all the edges verified so
     /// far and return an error only afterwards.
-    pub async fn update(&self, edges: Vec<EdgesWithSource>) -> (Vec<Edge>, Vec<bool>) {
-        self.updater.send_async(UpdateEdges(edges)).await.unwrap()
-    }
-}
-
-struct GraphActor {
-    clock: Clock,
-    graph: Weak<Graph>,
-    inner: Inner,
-}
-
-impl Actor for GraphActor {}
-
-#[derive(Debug)]
-struct UpdateEdges(Vec<EdgesWithSource>);
-
-impl Handler<UpdateEdges, (Vec<Edge>, Vec<bool>)> for GraphActor {
-    fn handle(&mut self, msg: UpdateEdges) -> (Vec<Edge>, Vec<bool>) {
+    pub fn update(&self, edges: Vec<EdgesWithSource>) -> (Vec<Edge>, Vec<bool>) {
+        let mut inner = self.inner.lock();
         let mut new_edges = vec![];
         let mut oks = vec![];
-        for es in msg.0 {
-            let (es, ok) = self.inner.add_edges(&self.clock, es);
+        for es in edges {
+            let (es, ok) = inner.add_edges(&self.clock, es);
             oks.push(ok);
             new_edges.extend(es);
         }
-        if let Some(graph) = self.graph.upgrade() {
-            let snapshot = self.inner.update(&self.clock, &graph.unreliable_peers.load());
-            let snapshot = Arc::new(snapshot);
-            graph.routing_table.update(snapshot.next_hops.clone(), snapshot.distances.clone());
-            graph.snapshot.store(snapshot);
-        }
+        let snapshot = inner.update(&self.clock, &self.unreliable_peers.load());
+        let snapshot = Arc::new(snapshot);
+        self.routing_table.update(snapshot.next_hops.clone(), snapshot.distances.clone());
+        self.snapshot.store(snapshot);
         (new_edges, oks)
     }
 }

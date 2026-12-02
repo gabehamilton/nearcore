@@ -234,7 +234,7 @@ async fn test_protocol_config_rpc() {
                 .await
                 .unwrap();
 
-            let runtime_config_store = RuntimeConfigStore::new(None);
+            let runtime_config_store = RuntimeConfigStore::new();
             let latest_runtime_config = runtime_config_store.get_config(PROTOCOL_VERSION);
             assert_eq!(
                 serde_json::json!(config_response.config_view.runtime_config),
@@ -379,6 +379,9 @@ async fn slow_test_tx_not_enough_balance_must_return_error() {
                 Ok(_) => panic!("Transaction must not succeed"),
                 Err(err) => {
                     println!("testing: {:?}", err.data);
+                    // The receipt gas is purchased at min_gas_purchase_price instead of the
+                    // current gas price, which increases the cost of sending a transaction.
+                    let expected_cost = "1100000000000245500818750000000000";
                     assert_eq!(
                         *err.data.unwrap(),
                         serde_json::json!({"TxExecutionError": {
@@ -386,7 +389,7 @@ async fn slow_test_tx_not_enough_balance_must_return_error() {
                                 "NotEnoughBalance": {
                                     "signer_id": "near.0",
                                     "balance": "950000000000000000000000000000000", // If something changes in setup just update this value
-                                    "cost": "1100000000000044636512500000000000",
+                                    "cost": expected_cost,
                                 }
                             }
                         }})
@@ -432,7 +435,7 @@ async fn slow_test_check_unknown_tx_must_return_error() {
                 if let Ok(Ok(block)) = res {
                     if block.header.height > 10 {
                         let _ = client
-                            .EXPERIMENTAL_tx_status(RpcTransactionStatusRequest {
+                            .tx_status(RpcTransactionStatusRequest {
                                 transaction_info: TransactionInfo::TransactionId {
                                     tx_hash,
                                     sender_account_id: transaction.transaction.signer_id().clone(),

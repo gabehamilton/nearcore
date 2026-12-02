@@ -2,13 +2,19 @@ use itertools::Itertools;
 use okapi::openapi3::{OpenApi, SchemaObject};
 use schemars::JsonSchema;
 use schemars::transform::transform_subschemas;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
 mod openrpc;
 
 use near_chain_configs::GenesisConfig;
+#[cfg(feature = "protocol_feature_spice")]
+use near_jsonrpc_primitives::types::light_client::{
+    RpcLightClientChunkExecutionProofRequest, RpcLightClientChunkExecutionProofResponse,
+    RpcLightClientExecutionOutcomeProofRequest, RpcLightClientExecutionOutcomeProofResponse,
+    RpcLightClientStateProofRequest, RpcLightClientStateProofResponse,
+};
 use near_jsonrpc_primitives::types::{
     blocks::{RpcBlockError, RpcBlockRequest, RpcBlockResponse},
     call_function::{RpcCallFunctionError, RpcCallFunctionRequest, RpcCallFunctionResponse},
@@ -21,6 +27,7 @@ use near_jsonrpc_primitives::types::{
     config::{RpcProtocolConfigError, RpcProtocolConfigRequest, RpcProtocolConfigResponse},
     congestion::{RpcCongestionLevelError, RpcCongestionLevelRequest, RpcCongestionLevelResponse},
     gas_price::{RpcGasPriceError, RpcGasPriceRequest, RpcGasPriceResponse},
+    indexer::{RpcIndexerBlockError, RpcIndexerBlockRequest, RpcIndexerBlockResponse},
     light_client::{
         RpcLightClientBlockProofRequest, RpcLightClientBlockProofResponse,
         RpcLightClientExecutionProofResponse, RpcLightClientNextBlockError,
@@ -40,7 +47,7 @@ use near_jsonrpc_primitives::types::{
     },
     status::{RpcHealthResponse, RpcStatusError, RpcStatusResponse},
     transactions::{
-        RpcSendTransactionRequest, RpcTransactionError, RpcTransactionResponse,
+        RpcSendTransactionEnvelopeRequest, RpcTransactionError, RpcTransactionResponse,
         RpcTransactionStatusRequest,
     },
     validator::{
@@ -358,7 +365,6 @@ pub(crate) const SCHEMAS_TO_REMOVE_REQUIRED_FROM: &[&str] = &[
     "CloudArchivalWriterConfig",
     "StateSyncConfig",
     "DumpConfig",
-    "ExternalStorageConfig",
     "SyncConcurrency",
     "EpochSyncConfig",
     "ChunkDistributionNetworkConfig",
@@ -405,6 +411,58 @@ impl schemars::transform::Transform for RemoveRequiredFrom {
         // Continue transforming subschemas recursively
         transform_subschemas(self, schema);
     }
+}
+
+/// Makes one field optional (drops it from `required`) in a single tagged variant
+/// of a `oneOf` schema. `RpcTransactionError` is `#[serde(tag = "name", content = "info")]`,
+/// so schemars marks the `info` content field required for every non-unit variant —
+/// including `TIMEOUT_ERROR`, whose payload is actually an `Option<TimeoutErrorCause>`.
+/// Advertising `info` as required would make clients generated from this spec reject
+/// `TIMEOUT_ERROR` responses from older nodes that omit it. Dropping it from `required`
+/// keeps those clients compatible across the node-upgrade boundary.
+#[derive(Debug, Clone)]
+pub struct MakeVariantFieldOptional {
+    schema: &'static str,
+    variant: &'static str,
+    field: &'static str,
+}
+
+impl MakeVariantFieldOptional {
+    pub fn new(schema: &'static str, variant: &'static str, field: &'static str) -> Self {
+        Self { schema, variant, field }
+    }
+}
+
+impl schemars::transform::Transform for MakeVariantFieldOptional {
+    fn transform(&mut self, schema: &mut schemars::Schema) {
+        // Schemas are in `$defs` at this point in the pipeline (see RemoveRequiredFrom).
+        if let Some(Value::Object(defs)) = schema.get_mut("$defs") {
+            if let Some(Value::Object(target)) = defs.get_mut(self.schema) {
+                if let Some(Value::Array(variants)) = target.get_mut("oneOf") {
+                    for variant in variants.iter_mut() {
+                        if variant_has_tag(variant, self.variant) {
+                            if let Some(Value::Array(required)) = variant.get_mut("required") {
+                                required.retain(|field| field.as_str() != Some(self.field));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Continue transforming subschemas recursively
+        transform_subschemas(self, schema);
+    }
+}
+
+/// Whether `variant` is the `#[serde(tag = "name")]` branch tagged with `tag`.
+fn variant_has_tag(variant: &Value, tag: &str) -> bool {
+    variant
+        .get("properties")
+        .and_then(|properties| properties.get("name"))
+        .and_then(|name| name.get("enum"))
+        .and_then(|values| values.as_array())
+        .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(tag)))
 }
 
 /// Interchanges `oneOf` and `allOf` in the schema for InterchangeOneOfsAndAllOfs transform
@@ -457,6 +515,12 @@ fn interchange_one_ofs_and_all_ofs(
 fn schemas_map<T: JsonSchema>() -> SchemasMap {
     let mut settings = schemars::generate::SchemaSettings::openapi3();
     settings.transforms.push(Box::new(RemoveRequiredFrom::new(SCHEMAS_TO_REMOVE_REQUIRED_FROM)));
+    // `TimeoutError`'s `info` payload is an `Option`, so it must not be advertised as required.
+    settings.transforms.push(Box::new(MakeVariantFieldOptional::new(
+        "RpcTransactionError",
+        "TIMEOUT_ERROR",
+        "info",
+    )));
 
     settings.transforms.insert(
         0,
@@ -643,7 +707,7 @@ fn whole_spec(all_schemas: SchemasMap, all_paths: PathsMap) -> OpenApi {
         openapi: "3.0.0".to_string(),
         info: okapi::openapi3::Info {
             title: "NEAR Protocol JSON RPC API".to_string(),
-            version: "1.2.10".to_string(),
+            version: "1.3.41".to_string(),
             ..Default::default()
         },
         paths: all_paths,
@@ -689,13 +753,13 @@ fn main() {
         "block_effects".to_string(),
         "Returns changes in block for given block height or hash over all transactions for all the types. Includes changes like account_touched, access_key_touched, data_touched, contract_code_touched.".to_string(),
     );
-    add_spec_for_path::<RpcSendTransactionRequest, CryptoHash, RpcTransactionError>(
+    add_spec_for_path::<RpcSendTransactionEnvelopeRequest, Option<CryptoHash>, RpcTransactionError>(
         &mut all_schemas,
         &mut all_paths,
         "broadcast_tx_async".to_string(),
-        "[Deprecated] Sends a transaction and immediately returns transaction hash. Consider using send_tx instead.".to_string(),
+        "[Deprecated] Sends a transaction and immediately returns transaction hash, or null for an external call, whose id depends on the block that includes it. Consider using send_tx instead.".to_string(),
     );
-    add_spec_for_path::<RpcSendTransactionRequest, RpcTransactionResponse, RpcTransactionError>(
+    add_spec_for_path::<RpcSendTransactionEnvelopeRequest, RpcTransactionResponse, RpcTransactionError>(
         &mut all_schemas,
         &mut all_paths,
         "broadcast_tx_commit".to_string(),
@@ -763,7 +827,7 @@ fn main() {
         "network_info".to_string(),
         "Queries the current state of node network connections. This includes information about active peers, transmitted data, known producers, etc.".to_string(),
     );
-    add_spec_for_path::<RpcSendTransactionRequest, RpcTransactionResponse, RpcTransactionError>(
+    add_spec_for_path::<RpcSendTransactionEnvelopeRequest, RpcTransactionResponse, RpcTransactionError>(
         &mut all_schemas,
         &mut all_paths,
         "send_tx".to_string(),
@@ -780,6 +844,14 @@ fn main() {
         &mut all_paths,
         "tx".to_string(),
         "Queries status of a transaction by hash and returns the final transaction result."
+            .to_string(),
+    );
+    add_spec_for_path::<RpcTransactionStatusRequest, RpcTransactionResponse, RpcTransactionError>(
+        &mut all_schemas,
+        &mut all_paths,
+        "tx_status".to_string(),
+        "Queries status of a transaction by hash, \
+        returning the final transaction result and details of all receipts."
             .to_string(),
     );
     add_spec_for_path::<RpcValidatorRequest, RpcValidatorResponse, RpcValidatorError>(
@@ -838,6 +910,45 @@ fn main() {
         "EXPERIMENTAL_light_client_block_proof".to_string(),
         "Returns the proofs for a transaction execution.".to_string(),
     );
+    #[cfg(feature = "protocol_feature_spice")]
+    add_spec_for_path::<
+        RpcLightClientChunkExecutionProofRequest,
+        RpcLightClientChunkExecutionProofResponse,
+        RpcLightClientProofError,
+    >(
+        &mut all_schemas,
+        &mut all_paths,
+        "EXPERIMENTAL_light_client_chunk_execution_proof".to_string(),
+        "Returns a proof that a chunk's certified execution roots are committed by the chain, verifiable against a trusted light client head.".to_string(),
+    );
+    #[cfg(feature = "protocol_feature_spice")]
+    add_spec_for_path::<
+        RpcLightClientExecutionOutcomeProofRequest,
+        RpcLightClientExecutionOutcomeProofResponse,
+        RpcLightClientProofError,
+    >(
+        &mut all_schemas,
+        &mut all_paths,
+        "EXPERIMENTAL_light_client_execution_outcome_proof".to_string(),
+        "Returns a transaction or receipt execution outcome together with its proof against the chunk's certified outcome root, verifiable against a trusted light client head.".to_string(),
+    );
+    #[cfg(feature = "protocol_feature_spice")]
+    add_spec_for_path::<
+        RpcLightClientStateProofRequest,
+        RpcLightClientStateProofResponse,
+        RpcLightClientProofError,
+    >(
+        &mut all_schemas,
+        &mut all_paths,
+        "EXPERIMENTAL_light_client_state_proof".to_string(),
+        "Returns a value from a shard's state together with its trie proof against the chunk's certified state root, verifiable against a trusted light client head.".to_string(),
+    );
+    add_spec_for_path::<RpcIndexerBlockRequest, RpcIndexerBlockResponse, RpcIndexerBlockError>(
+        &mut all_schemas,
+        &mut all_paths,
+        "EXPERIMENTAL_indexer_block".to_string(),
+        "Returns an indexer streamer message and tracked shard coverage for a block hash. Requires enable_indexer_rpc and retained execution data.".to_string(),
+    );
     add_spec_for_path::<RpcProtocolConfigRequest, RpcProtocolConfigResponse, RpcProtocolConfigError>(
         &mut all_schemas,
         &mut all_paths,
@@ -861,7 +972,10 @@ fn main() {
         &mut all_schemas,
         &mut all_paths,
         "EXPERIMENTAL_tx_status".to_string(),
-        "Queries status of a transaction by hash, returning the final transaction result and details of all receipts.".to_string(),
+        "[Deprecated] Queries status of a transaction by hash, \
+        returning the final transaction result and details of all receipts. \
+        Consider using `tx_status` instead."
+            .to_string(),
     );
     add_spec_for_path::<RpcValidatorsOrderedRequest, RpcValidatorsOrderedResponse, RpcValidatorError>(
         &mut all_schemas,

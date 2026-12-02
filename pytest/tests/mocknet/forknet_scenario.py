@@ -14,6 +14,12 @@ import re
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / 'lib'))
 from configured_logger import logger
+import mocknet_ssh
+
+# Scripted runs issue commands back to back, so an idle shared ssh master
+# connection only needs to survive the gaps between steps. mirror.py uses a
+# longer timeout for manual use; MOCKNET_SSH_CONTROL_PERSIST overrides both.
+mocknet_ssh.set_default_ssh_control_persist('10m')
 
 from forknet_scenarios import get_test_case, get_available_test_cases
 
@@ -130,6 +136,8 @@ def handle_start_test(test_setup):
     test_setup.wait_for_network_to_be_ready()
     logger.info("🔄 Amending epoch config...")
     test_setup.amend_epoch_config()
+    logger.info("🔄 Amending genesis...")
+    test_setup.amend_genesis()
     logger.info("🔄 Amending configs before test start...")
     test_setup.amend_configs_before_test_start()
     logger.info("🔄 Starting network...")
@@ -170,7 +178,6 @@ def main():
         description='Forknet cluster parameters to launch a release test')
     parser.set_defaults(
         chain_id=CHAIN_ID,
-        local_test=False,
         host_type="all",
         host_filter=None,
         select_partition=None,

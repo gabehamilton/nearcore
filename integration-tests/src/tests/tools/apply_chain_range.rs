@@ -178,5 +178,7 @@ fn test_apply_chain_range_no_chunks() {
         }
     }
     assert_eq!(has_tx, 1, "{:#?}", lines);
-    assert_eq!(no_tx, 8, "{:#?}", lines);
+    // The send_money tx produces an extra refund receipt at some height, turning one
+    // "no_tx, no_receipt" line into a receipt-bearing line.
+    assert_eq!(no_tx, 7, "{:#?}", lines);
 }

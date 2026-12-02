@@ -118,9 +118,9 @@ use std::iter;
 use std::sync::Arc;
 use std::time::Instant;
 use utils::{
-    average_cost, fn_cost, fn_cost_count, fn_cost_in_contract, fn_cost_with_setup,
-    generate_data_only_contract, generate_fn_name, noop_function_call_cost, read_resource,
-    transaction_cost, transaction_cost_ext,
+    average_cost, extra_refund_block_latency, fn_cost, fn_cost_count, fn_cost_in_contract,
+    fn_cost_with_setup, generate_data_only_contract, generate_fn_name, noop_function_call_cost,
+    read_resource, transaction_cost, transaction_cost_ext,
 };
 use vm_estimator::{compile_single_contract_cost, compute_compile_cost_vm};
 
@@ -248,6 +248,17 @@ static ALL_COSTS: &[(Cost, fn(&mut EstimatorContext) -> GasCost)] = &[
         Cost::ActionDeterministicStateInitPerByteSendNotSir,
         action_costs::deterministic_state_init_byte_send,
     ),
+    (Cost::ActionUniversalStateInitPerByte, action_costs::universal_state_init_byte_total),
+    (Cost::ActionUniversalStateInitPerByteExec, action_costs::universal_state_init_byte_exec),
+    (Cost::ActionUniversalStateInitPerByteSendSir, action_costs::universal_state_init_byte_send),
+    (Cost::ActionUniversalStateInitPerByteSendNotSir, action_costs::universal_state_init_byte_send),
+    (Cost::ActionUniversalStateInitPerEntry, action_costs::universal_state_init_entry_total),
+    (Cost::ActionUniversalStateInitPerEntryExec, action_costs::universal_state_init_entry_exec),
+    (Cost::ActionUniversalStateInitPerEntrySendSir, action_costs::universal_state_init_entry_send),
+    (
+        Cost::ActionUniversalStateInitPerEntrySendNotSir,
+        action_costs::universal_state_init_entry_send,
+    ),
     (Cost::HostFunctionCall, host_function_call),
     (Cost::WasmInstruction, wasm_instruction),
     (Cost::OpFloat, adversarial_float_nan_canonicalization),
@@ -275,6 +286,14 @@ static ALL_COSTS: &[(Cost, fn(&mut EstimatorContext) -> GasCost)] = &[
     (Cost::Keccak256Byte, keccak256_byte),
     (Cost::Keccak512Base, keccak512_base),
     (Cost::Keccak512Byte, keccak512_byte),
+    (Cost::UniversalStateInitToAccountIdBase, universal_state_init_to_account_id_base),
+    (Cost::UniversalStateInitToAccountIdByte, universal_state_init_to_account_id_byte),
+    (Cost::Sha3256Base, sha3_256_base),
+    (Cost::Sha3256Byte, sha3_256_byte),
+    (Cost::Sha3384Base, sha3_384_base),
+    (Cost::Sha3384Byte, sha3_384_byte),
+    (Cost::Sha3512Base, sha3_512_base),
+    (Cost::Sha3512Byte, sha3_512_byte),
     (Cost::Ripemd160Base, ripemd160_base),
     (Cost::Ripemd160Block, ripemd160_block),
     (Cost::EcrecoverBase, ecrecover_base),
@@ -282,6 +301,8 @@ static ALL_COSTS: &[(Cost, fn(&mut EstimatorContext) -> GasCost)] = &[
     (Cost::Ed25519VerifyByte, ed25519_verify_byte),
     (Cost::P256VerifyBase, p256_verify_base),
     (Cost::P256VerifyByte, p256_verify_byte),
+    (Cost::MlDsaVerifyBase, ml_dsa_verify_base),
+    (Cost::MlDsaVerifyByte, ml_dsa_verify_byte),
     (Cost::AltBn128G1MultiexpBase, alt_bn128g1_multiexp_base),
     (Cost::AltBn128G1MultiexpElement, alt_bn128g1_multiexp_element),
     (Cost::AltBn128G1SumBase, alt_bn128g1_sum_base),
@@ -397,7 +418,7 @@ fn action_receipt_creation(ctx: &mut EstimatorContext) -> GasCost {
     };
     let block_size = 100;
     // Sender != Receiver means this will be executed over two blocks.
-    let block_latency = 1;
+    let block_latency = 1 + extra_refund_block_latency();
     let cost = transaction_cost_ext(ctx, block_size, &mut make_transaction, block_latency).0;
 
     ctx.cached.action_receipt_creation = Some(cost.clone());
@@ -432,7 +453,7 @@ fn action_transfer(ctx: &mut EstimatorContext) -> GasCost {
         };
         let block_size = 100;
         // Transferring from one account to another may touch two shards, thus executes over two blocks.
-        let block_latency = 1;
+        let block_latency = 1 + extra_refund_block_latency();
         transaction_cost_ext(ctx, block_size, &mut make_transaction, block_latency).0
     };
 
@@ -456,7 +477,7 @@ fn action_create_account(ctx: &mut EstimatorContext) -> GasCost {
         };
         let block_size = 100;
         // Creating a new account is initiated by an account that potentially is on a different shard. Thus, it executes over two blocks.
-        let block_latency = 1;
+        let block_latency = 1 + extra_refund_block_latency();
         transaction_cost_ext(ctx, block_size, &mut make_transaction, block_latency).0
     };
 
@@ -722,7 +743,8 @@ fn deploy_contract_cost(
     };
     // Use a small block size since deployments are gas heavy.
     let block_size = 5;
-    let (total_cost, _ext) = transaction_cost_ext(ctx, block_size, &mut make_transaction, 0);
+    let (total_cost, _ext) =
+        transaction_cost_ext(ctx, block_size, &mut make_transaction, extra_refund_block_latency());
     let base_cost = action_sir_receipt_creation(ctx);
 
     total_cost.saturating_sub(&base_cost, &NonNegativeTolerance::PER_MILLE)
@@ -809,7 +831,7 @@ fn contract_compile_base_per_byte_v2(ctx: &mut EstimatorContext) -> (GasCost, Ga
 }
 
 fn pure_deploy_bytes(ctx: &mut EstimatorContext) -> GasCost {
-    let config_store = RuntimeConfigStore::new(None);
+    let config_store = RuntimeConfigStore::new();
     let vm_config = config_store.get_config(PROTOCOL_VERSION).wasm_config.clone();
     let small_code = generate_data_only_contract(0, &vm_config);
     let large_code = generate_data_only_contract(
@@ -829,7 +851,7 @@ fn action_function_call_base(ctx: &mut EstimatorContext) -> GasCost {
     if let Some(cost) = &ctx.cached.function_call_base {
         return cost.clone();
     }
-    let config_store = RuntimeConfigStore::new(None);
+    let config_store = RuntimeConfigStore::new();
     let vm_config = config_store.get_config(PROTOCOL_VERSION).wasm_config.clone();
     let n_actions = 100;
     let code = generate_data_only_contract(0, &vm_config);
@@ -867,7 +889,7 @@ fn inner_action_function_call_per_byte(ctx: &mut EstimatorContext, arg_len: usiz
         tb.transaction_from_function_call(sender, "noop", args)
     };
     let block_size = 5;
-    let block_latency = 0;
+    let block_latency = extra_refund_block_latency();
     transaction_cost_ext(ctx, block_size, &mut make_transaction, block_latency).0
 }
 
@@ -889,7 +911,7 @@ fn contract_loading_base_per_byte(ctx: &mut EstimatorContext) -> (GasCost, GasCo
     (base, per_byte)
 }
 fn function_call_per_storage_byte(ctx: &mut EstimatorContext) -> GasCost {
-    let config_store = RuntimeConfigStore::new(None);
+    let config_store = RuntimeConfigStore::new();
     let vm_config = config_store.get_config(PROTOCOL_VERSION).wasm_config.clone();
     let n_actions = 5;
 
@@ -906,11 +928,11 @@ fn function_call_per_storage_byte(ctx: &mut EstimatorContext) -> GasCost {
 fn data_receipt_creation_base(ctx: &mut EstimatorContext) -> GasCost {
     // NB: there isn't `ExtCosts` for data receipt creation, so we ignore (`_`) the counts.
     // The function returns a chain of two promises.
-    let block_latency = 2;
+    let block_latency = 2 + extra_refund_block_latency();
     let (total_cost, _) =
         fn_cost_count(ctx, "data_receipt_10b_1000", ExtCosts::base, block_latency);
     // The function returns a promise.
-    let block_latency = 1;
+    let block_latency = 1 + extra_refund_block_latency();
     let (base_cost, _) =
         fn_cost_count(ctx, "data_receipt_base_10b_1000", ExtCosts::base, block_latency);
 
@@ -921,11 +943,11 @@ fn data_receipt_creation_base(ctx: &mut EstimatorContext) -> GasCost {
 fn data_receipt_creation_per_byte(ctx: &mut EstimatorContext) -> GasCost {
     // NB: there isn't `ExtCosts` for data receipt creation, so we ignore (`_`) the counts.
     // The function returns a chain of two promises.
-    let block_latency = 2;
+    let block_latency = 2 + extra_refund_block_latency();
     let (total_cost, _) =
         fn_cost_count(ctx, "data_receipt_100kib_40", ExtCosts::base, block_latency);
     // The function returns a chain of two promises.
-    let block_latency = 2;
+    let block_latency = 2 + extra_refund_block_latency();
     let (base_cost, _) = fn_cost_count(ctx, "data_receipt_10b_40", ExtCosts::base, block_latency);
 
     let bytes_per_transaction = 1000 * 100 * 1024;
@@ -946,7 +968,7 @@ fn action_delegate_base(ctx: &mut EstimatorContext) -> GasCost {
             tb.transaction_from_actions(sender, receiver, vec![action])
         };
         // meta tx is delayed by 2 block compared to local receipt
-        let block_latency = 2;
+        let block_latency = 2 + extra_refund_block_latency();
         let block_size = 100;
         let (gas_cost, _ext_costs) =
             transaction_cost_ext(ctx, block_size, &mut make_transaction, block_latency);
@@ -1036,7 +1058,7 @@ fn deterministic_state_init_cost(
 }
 
 fn host_function_call(ctx: &mut EstimatorContext) -> GasCost {
-    let block_latency = 0;
+    let block_latency = extra_refund_block_latency();
     let (total_cost, count) = fn_cost_count(ctx, "base_1M", ExtCosts::base, block_latency);
     assert_eq!(count, 1_000_000);
 
@@ -1054,7 +1076,7 @@ fn wasm_instruction(ctx: &mut EstimatorContext) -> GasCost {
 
     let code = ContractCode::new(code.to_vec(), None);
     let mut fake_external = MockedExternal::with_code(code.clone_for_tests());
-    let config_store = RuntimeConfigStore::new(None);
+    let config_store = RuntimeConfigStore::new();
     let mut config = config_store.get_config(PROTOCOL_VERSION).wasm_config.as_ref().clone();
     config.vm_kind = vm_kind;
     // The soak test contract is a finite loop that must exhaust gas to abort.
@@ -1066,7 +1088,10 @@ fn wasm_instruction(ctx: &mut EstimatorContext) -> GasCost {
 
     let mut run = || {
         let context = create_context(vec![]);
-        let gas_counter = context.make_gas_counter(&config);
+        let gas_counter = context
+            .make_gas_counter(&config)
+            .prepare_for_contract(&config, "cpu_ram_soak_test", fake_external.code_len())
+            .expect("contract loading charge failed");
         let vm_result = vm_kind
             .runtime(config.clone())
             .unwrap()
@@ -1182,6 +1207,63 @@ fn keccak512_byte(ctx: &mut EstimatorContext) -> GasCost {
     fn_cost(ctx, "keccak512_10kib_10k", ExtCosts::keccak512_byte, 10 * 1024 * 10_000)
 }
 
+fn universal_state_init_to_account_id_base(ctx: &mut EstimatorContext) -> GasCost {
+    if let Some(cost) = &ctx.cached.universal_state_init_to_account_id_base {
+        return cost.clone();
+    }
+    let cost = fn_cost(
+        ctx,
+        "universal_state_init_to_account_id_10b_10k",
+        ExtCosts::universal_state_init_to_account_id_base,
+        10_000,
+    );
+    ctx.cached.universal_state_init_to_account_id_base.insert(cost).clone()
+}
+/// The length of the state init that the dense functions of the estimator contract derive an
+/// id from, see `dense_state_init` there.
+const UNIVERSAL_STATE_INIT_DENSE_BYTES: u64 = 2 + 4 + 852 * 12 + 4;
+
+fn universal_state_init_to_account_id_byte(ctx: &mut EstimatorContext) -> GasCost {
+    let base = universal_state_init_to_account_id_base(ctx);
+    // inside the WASM function, there are 10k calls to the host function.
+    let base_call_num = 10_000;
+    let total_bytes = base_call_num * UNIVERSAL_STATE_INIT_DENSE_BYTES;
+    // Two shapes of the same entries. The sorted payload is canonical, so it is decoded,
+    // re-encoded and hashed. The unsorted one is also sorted while it is decoded, and
+    // rejected before it is hashed. Neither is the slower one for certain, so charge for
+    // whichever is.
+    let mut byte = |method: &str| {
+        let cost =
+            fn_cost(ctx, method, ExtCosts::universal_state_init_to_account_id_byte, total_bytes);
+        // subtract the base cost, which `fn_cost` has already spread over the bytes
+        cost - base.clone() / UNIVERSAL_STATE_INIT_DENSE_BYTES
+    };
+    let sorted = byte("universal_state_init_to_account_id_10kib_10k");
+    let unsorted = byte("universal_state_init_to_account_id_10kib_10k_unsorted");
+    std::cmp::max(sorted, unsorted)
+}
+
+fn sha3_256_base(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_256_10b_10k", ExtCosts::sha3_256_base, 10_000)
+}
+fn sha3_256_byte(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_256_10kib_10k", ExtCosts::sha3_256_byte, 10 * 1024 * 10_000)
+}
+
+fn sha3_384_base(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_384_10b_10k", ExtCosts::sha3_384_base, 10_000)
+}
+fn sha3_384_byte(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_384_10kib_10k", ExtCosts::sha3_384_byte, 10 * 1024 * 10_000)
+}
+
+fn sha3_512_base(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_512_10b_10k", ExtCosts::sha3_512_base, 10_000)
+}
+fn sha3_512_byte(ctx: &mut EstimatorContext) -> GasCost {
+    fn_cost(ctx, "sha3_512_10kib_10k", ExtCosts::sha3_512_byte, 10 * 1024 * 10_000)
+}
+
 fn ripemd160_base(ctx: &mut EstimatorContext) -> GasCost {
     fn_cost(ctx, "ripemd160_10b_10k", ExtCosts::ripemd160_base, 10_000)
 }
@@ -1229,6 +1311,26 @@ fn p256_verify_byte(ctx: &mut EstimatorContext) -> GasCost {
     let iteration_bytes = 16384;
     let total_bytes = base_call_num * iteration_bytes;
     let byte = fn_cost(ctx, "p256_verify_16kib_64", ExtCosts::p256_verify_byte, total_bytes);
+    // need to subtract the base cost, which has already been divided by the number of bytes per iteration
+    byte - base / iteration_bytes
+}
+
+fn ml_dsa_verify_base(ctx: &mut EstimatorContext) -> GasCost {
+    if let Some(cost) = &ctx.cached.ml_dsa_verify_base {
+        return cost.clone();
+    }
+    let cost = fn_cost(ctx, "ml_dsa_verify_32b_500", ExtCosts::ml_dsa_verify_base, 500);
+    ctx.cached.ml_dsa_verify_base.insert(cost).clone()
+}
+
+fn ml_dsa_verify_byte(ctx: &mut EstimatorContext) -> GasCost {
+    let base = ml_dsa_verify_base(ctx);
+    // inside the WASM function, there are 64 calls to `ml_dsa_verify`.
+    let base_call_num = 64;
+    // each call checks a message of size 16kiB
+    let iteration_bytes = 16384;
+    let total_bytes = base_call_num * iteration_bytes;
+    let byte = fn_cost(ctx, "ml_dsa_verify_16kib_64", ExtCosts::ml_dsa_verify_byte, total_bytes);
     // need to subtract the base cost, which has already been divided by the number of bytes per iteration
     byte - base / iteration_bytes
 }
@@ -1560,8 +1662,12 @@ fn yield_create_base(ctx: &mut EstimatorContext) -> GasCost {
     let result = if let Some(cost) = &ctx.cached.yield_create_base {
         cost.clone()
     } else {
-        let (result, count) =
-            fn_cost_count(ctx, "yield_create_base", ExtCosts::yield_create_base, 0);
+        let (result, count) = fn_cost_count(
+            ctx,
+            "yield_create_base",
+            ExtCosts::yield_create_base,
+            extra_refund_block_latency(),
+        );
         assert_eq!(count, 1000);
         let result = result / count;
         ctx.cached.yield_create_base.insert(result).clone()
@@ -1572,13 +1678,17 @@ fn yield_create_base(ctx: &mut EstimatorContext) -> GasCost {
 fn yield_create_byte(ctx: &mut EstimatorContext) -> GasCost {
     let noop_function_call = noop_function_call_cost(ctx);
     let base_cost = yield_create_base(ctx);
-    let method_cost =
-        fn_cost_count(ctx, "yield_create_byte_100b_method_length", ExtCosts::yield_create_base, 0);
+    let method_cost = fn_cost_count(
+        ctx,
+        "yield_create_byte_100b_method_length",
+        ExtCosts::yield_create_base,
+        extra_refund_block_latency(),
+    );
     let argument_cost = fn_cost_count(
         ctx,
         "yield_create_byte_1000b_argument_length",
         ExtCosts::yield_create_base,
-        0,
+        extra_refund_block_latency(),
     );
     let compute = |(cost, count): (GasCost, u64), bytes: u64| -> GasCost {
         let it = cost.saturating_sub(&noop_function_call, &NonNegativeTolerance::PER_MILLE) / count;
@@ -1592,8 +1702,12 @@ fn yield_create_with_id_base(ctx: &mut EstimatorContext) -> GasCost {
     let result = if let Some(cost) = &ctx.cached.yield_create_with_id_base {
         cost.clone()
     } else {
-        let (result, count) =
-            fn_cost_count(ctx, "yield_create_with_id_base", ExtCosts::yield_create_with_id_base, 0);
+        let (result, count) = fn_cost_count(
+            ctx,
+            "yield_create_with_id_base",
+            ExtCosts::yield_create_with_id_base,
+            extra_refund_block_latency(),
+        );
         assert_eq!(count, 1000);
         let result = result / count;
         ctx.cached.yield_create_with_id_base.insert(result).clone()

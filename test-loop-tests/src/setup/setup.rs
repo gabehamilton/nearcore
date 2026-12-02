@@ -30,6 +30,7 @@ use near_client::sync_jobs_actor::SyncJobsActor;
 use near_client::{
     AsyncComputationMultiSpawner, ChunkEndorsementHandlerActor, Client, PartialWitnessActor,
     RpcHandlerActor, RpcHandlerConfig, StateRequestActor, ViewClientActor,
+    ViewClientRequestManager,
 };
 use near_client::{
     ChunkValidationActor, ChunkValidationSender, ChunkValidationSenderForPartialWitness,
@@ -44,8 +45,10 @@ use near_primitives::test_utils::create_test_signer;
 use near_store::adapter::StoreAdapter;
 use near_store::config::SplitStorageConfig;
 use near_store::{StoreConfig, TrieConfig};
-use near_vm_runner::{ContractRuntimeCache, FilesystemContractRuntimeCache};
-use nearcore::state_sync::StateSyncDumper;
+use near_vm_runner::{
+    ContractRuntimeCache, FilesystemContractRuntimeCache, NoContractRuntimeCache,
+};
+use nearcore::state_sync_dumper::StateSyncDumper;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -71,6 +74,7 @@ pub fn setup_client(
         chunks_storage,
         drop_conditions,
         load_memtries_for_tracked_shards,
+        disable_compiled_contract_cache,
         task_delay_fn,
         ..
     } = shared_state;
@@ -107,7 +111,11 @@ pub fn setup_client(
         epoch_config_store.clone(),
     );
 
-    let contract_cache = FilesystemContractRuntimeCache::test().expect("filesystem contract cache");
+    let contract_cache: Box<dyn ContractRuntimeCache> = if *disable_compiled_contract_cache {
+        Box::new(NoContractRuntimeCache)
+    } else {
+        Box::new(FilesystemContractRuntimeCache::test().expect("filesystem contract cache"))
+    };
     let snapshot_every_n_epochs = client_config
         .cloud_archival_writer
         .as_ref()
@@ -125,6 +133,7 @@ pub fn setup_client(
         client_config.cloud_archival_writer.is_some(),
         snapshot_every_n_epochs,
         client_config.save_receipt_to_tx,
+        client_config.max_gas_burnt_view,
     );
 
     let state_snapshot = StateSnapshotActor::new(
@@ -167,10 +176,11 @@ pub fn setup_client(
     const DEFAULT_TASK_DELAY: Duration = Duration::milliseconds(80);
     let task_delay_fn = task_delay_fn.clone();
     let acc = account_id.clone();
+    let task_delay = move |task_name: &str| {
+        task_delay_fn.as_ref().and_then(|f| f(&acc, task_name)).unwrap_or(DEFAULT_TASK_DELAY)
+    };
     let multi_spawner = AsyncComputationMultiSpawner::all_custom(Arc::new(
-        test_loop.async_computation_spawner(identifier, move |task_name| {
-            task_delay_fn.as_ref().and_then(|f| f(&acc, task_name)).unwrap_or(DEFAULT_TASK_DELAY)
-        }),
+        test_loop.async_computation_spawner(identifier, task_delay.clone()),
     ));
 
     let chunk_validation_client_sender = LateBoundSender::<ChunkValidationSender>::new();
@@ -187,7 +197,7 @@ pub fn setup_client(
         validator_signer.clone(),
         true,
         [0; 32],
-        Some(snapshot_callbacks),
+        Some(snapshot_callbacks.clone()),
         multi_spawner,
         partial_witness_adapter.as_multi_sender(),
         resharding_sender.as_multi_sender(),
@@ -227,6 +237,7 @@ pub fn setup_client(
                 client_config.cloud_archival_writer.is_some(),
                 snapshot_every_n_epochs,
                 client_config.save_receipt_to_tx,
+                client_config.max_gas_burnt_view,
             );
             (view_epoch_manager, view_shard_tracker, view_runtime_adapter)
         } else {
@@ -242,6 +253,7 @@ pub fn setup_client(
         client_config.clone(),
         near_client::adversarial::Controls::default(),
         validator_signer.clone(),
+        Arc::new(RwLock::new(ViewClientRequestManager::new())),
     )
     .unwrap();
     let state_request_actor = StateRequestActor::new(
@@ -255,6 +267,7 @@ pub fn setup_client(
 
     let head = client.chain.head().unwrap();
     let header_head = client.chain.header_head().unwrap();
+    let chunks_store = storage.split_store.clone().unwrap_or_else(|| storage.hot_store.clone());
     let shards_manager = ShardsManagerActor::new(
         test_loop.clock(),
         validator_signer.clone(),
@@ -263,7 +276,7 @@ pub fn setup_client(
         shard_tracker.clone(),
         network_adapter.as_sender(),
         client_adapter.as_sender(),
-        storage.hot_store.chunk_store(),
+        chunks_store.chunk_store(),
         <_>::clone(&head),
         <_>::clone(&header_head),
         Duration::milliseconds(100),
@@ -285,9 +298,9 @@ pub fn setup_client(
         client_config.orphan_state_witness_max_size.as_u64(),
     );
     let chunk_executor_sender = if cfg!(feature = "protocol_feature_spice") {
-        chunk_executor_adapter.as_sender()
+        chunk_executor_adapter.as_multi_sender()
     } else {
-        noop().into_sender()
+        noop().into_multi_sender()
     };
     let spice_chunk_validator_sender = if cfg!(feature = "protocol_feature_spice") {
         spice_chunk_validator_adapter.as_sender()
@@ -416,13 +429,11 @@ pub fn setup_client(
         Arc::new(test_loop.future_spawner(identifier)),
         client_config.cloud_archival_writer.clone(),
         genesis.config.genesis_height,
-        runtime_adapter.clone(),
         storage.hot_store,
         storage.cloud_storage.as_ref(),
         shard_tracker.clone(),
         epoch_manager.clone(),
-    )
-    .unwrap();
+    );
     let cloud_archival_writer_handle = test_loop.data.register_data(cloud_archival_writer_handle);
 
     let resharding_actor = ReshardingActor::new(
@@ -441,12 +452,15 @@ pub fn setup_client(
     let spice_core_writer_actor = SpiceCoreWriterActor::new(
         runtime_adapter.store().chain_store(),
         epoch_manager.clone(),
+        shard_tracker.clone(),
+        validator_signer.clone(),
         spice_core_reader.clone(),
         chunk_executor_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
     );
 
     let spice_data_distributor_actor = SpiceDataDistributorActor::new(
+        test_loop.clock(),
         epoch_manager.clone(),
         runtime_adapter.store().chain_store(),
         validator_signer.clone(),
@@ -467,7 +481,7 @@ pub fn setup_client(
         shard_tracker.clone(),
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
-        Arc::new(test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80))),
+        Arc::new(test_loop.async_computation_spawner(identifier, task_delay)),
         chunk_executor_adapter.as_sender(),
         spice_core_writer_adapter.as_sender(),
         spice_data_distributor_adapter.as_multi_sender(),
@@ -477,6 +491,7 @@ pub fn setup_client(
             save_receipt_to_tx: client_config.save_receipt_to_tx,
             save_state_changes: client_config.save_state_changes,
         },
+        Some(snapshot_callbacks),
     );
 
     let spice_data_distributor_sender = test_loop.data.register_actor(
@@ -500,7 +515,7 @@ pub fn setup_client(
         )),
     );
 
-    test_loop.data.register_actor(
+    let spice_chunk_validator_sender = test_loop.data.register_actor(
         identifier,
         spice_chunk_validator_actor,
         Some(spice_chunk_validator_adapter),
@@ -518,6 +533,7 @@ pub fn setup_client(
         runtime_adapter.store().chain_store(),
     )));
 
+    let tracked_shards_config = client_config.tracked_shards_config.clone();
     let state_sync_dumper = StateSyncDumper {
         clock: test_loop.clock(),
         client_config,
@@ -572,6 +588,7 @@ pub fn setup_client(
         test_loop.data.register_actor(identifier, peer_manager_actor, Some(network_adapter));
 
     let jsonrpc_router = create_testloop_jsonrpc_router(
+        shared_state.rpc_config.clone(),
         test_loop.clock(),
         &client_sender,
         &view_client_sender,
@@ -599,6 +616,7 @@ pub fn setup_client(
         resharding_sender,
         state_sync_dumper_handle,
         spice_data_distributor_sender,
+        spice_chunk_validator_sender,
         spice_core_writer_sender,
         cold_store_sender,
         cloud_storage_sender,
@@ -612,7 +630,7 @@ pub fn setup_client(
     // Add the client to the network shared state before returning data
     // Note that this can potentially overwrite an existing client with the same account_id
     // and all new messages would be redirected to the new client.
-    network_shared_state.add_client(&node_data);
+    network_shared_state.add_client(&node_data, tracked_shards_config);
     if is_archival {
         network_shared_state.mark_archival(&node_data.peer_id);
     }

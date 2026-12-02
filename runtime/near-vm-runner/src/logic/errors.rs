@@ -1,6 +1,8 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use bytesize::ByteSize;
 use std::any::Any;
+#[cfg(any(feature = "wasmtime_vm", test))]
+use std::borrow::Cow;
 use std::fmt::{self, Error, Formatter};
 use std::io;
 
@@ -24,8 +26,15 @@ pub enum VMRunnerError {
     /// Type erased error from `External` trait implementation.
     #[error("external error")]
     ExternalError(AnyError),
+    /// Non-deterministic error.
+    #[error("non-deterministic error during contract execution: {0}")]
+    Nondeterministic(String),
     #[error("unknown error during contract execution: {debug_message}")]
     WasmUnknownError { debug_message: String },
+    /// The VM could not complete contract compilation, for example because a
+    /// compiler worker crashed or ran out of resources.
+    #[error("unknown error during contract compilation: {debug_message}")]
+    WasmCompilationUnknownError { debug_message: String },
     #[error("account has no associated contract code")]
     ContractCodeNotPresent,
 }
@@ -56,12 +65,6 @@ pub enum FunctionCallError {
     LoadingError {
         msg: String,
     },
-    /// The VM runner reported an unrecoverable internal failure (e.g. an
-    /// unhandled wasmtime trap). Surfaced instead of panicking so a single bad
-    /// node does not crash the network; the message is for diagnostics only.
-    WasmUnknownError {
-        msg: String,
-    },
 }
 
 impl FunctionCallError {
@@ -69,9 +72,9 @@ impl FunctionCallError {
         const BASE_SIZE: usize = 4; // to roughly accommodate for static parts of the enum
         match self {
             FunctionCallError::CompilationError(e) => e.size_bytes_approximate(),
-            FunctionCallError::LinkError { msg }
-            | FunctionCallError::LoadingError { msg }
-            | FunctionCallError::WasmUnknownError { msg } => BASE_SIZE + msg.len(),
+            FunctionCallError::LinkError { msg } | FunctionCallError::LoadingError { msg } => {
+                BASE_SIZE + msg.len()
+            }
             FunctionCallError::MethodResolveError(_)
             | FunctionCallError::WasmTrap(_)
             | FunctionCallError::HostError(_) => BASE_SIZE,
@@ -119,6 +122,31 @@ pub enum MethodResolveError {
     MethodEmptyName,
     MethodNotFound,
     MethodInvalidSignature,
+}
+
+/// The maximum message size that fits in a daemon `CompileResponse::Err` frame.
+///
+/// The frame contains a one-byte enum discriminant and a four-byte Borsh string
+/// length in addition to the message itself.
+#[cfg(any(feature = "wasmtime_vm", test))]
+pub(crate) const MAX_WASMTIME_COMPILATION_ERROR_MESSAGE_SIZE: usize = 1024 * 1024 - 5;
+#[cfg(any(feature = "wasmtime_vm", test))]
+const TRUNCATED_WASMTIME_COMPILATION_ERROR_SUFFIX: &str = "\n[compiler error truncated]";
+
+/// Limit a Wasmtime compiler error consistently between in-process and daemon
+/// compilation, so either path produces the same cache entry.
+#[cfg(any(feature = "wasmtime_vm", test))]
+pub(crate) fn truncate_wasmtime_compilation_error_message(message: &str) -> Cow<'_, str> {
+    if message.len() <= MAX_WASMTIME_COMPILATION_ERROR_MESSAGE_SIZE {
+        return Cow::Borrowed(message);
+    }
+
+    let mut prefix_len = MAX_WASMTIME_COMPILATION_ERROR_MESSAGE_SIZE
+        - TRUNCATED_WASMTIME_COMPILATION_ERROR_SUFFIX.len();
+    while !message.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+    Cow::Owned(format!("{}{}", &message[..prefix_len], TRUNCATED_WASMTIME_COMPILATION_ERROR_SUFFIX))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshDeserialize, BorshSerialize, strum::IntoStaticStr)]
@@ -210,6 +238,8 @@ pub enum PrepareError {
     /// A function's max operand-stack size (in bytes) exceeds
     /// `max_operand_stack_bytes_per_function`.
     OperandStackTooLarge = 18,
+    /// Contract declares too many entries in the wasm global section.
+    TooManyGlobals = 19,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
@@ -276,6 +306,12 @@ pub enum HostError {
     ProhibitedInView {
         method_name: String,
     },
+    /// `method_name` is not allowed in external contract calls, or in the receipts they lead to
+    ProhibitedInExternalCall {
+        method_name: String,
+    },
+    /// An external contract call has an attached deposit, which it cannot have
+    DepositInExternalCall,
     /// The total number of logs will exceed the limit.
     NumberOfLogsExceeded {
         limit: u64,
@@ -319,7 +355,7 @@ pub enum HostError {
     Deprecated {
         method_name: String,
     },
-    /// General errors for ECDSA recover.
+    /// Invalid input to `ecrecover`. See `ecrecover` for the cases.
     ECRecoverError {
         msg: String,
     },
@@ -328,8 +364,7 @@ pub enum HostError {
     AltBn128InvalidInput {
         msg: String,
     },
-    /// Invalid input to ed25519 signature verification function (e.g. signature cannot be
-    /// derived from bytes).
+    /// Invalid input to `ed25519_verify`. See `ed25519_verify` for the cases.
     Ed25519VerifyInvalidInput {
         msg: String,
     },
@@ -337,6 +372,13 @@ pub enum HostError {
     /// bytes or public key is not 33 bytes). Parse failures of otherwise
     /// well-sized inputs return 0 from the host function instead of aborting.
     P256VerifyInvalidInput {
+        msg: String,
+    },
+    /// Input length mismatch for ML-DSA-65 signature verification (signature is
+    /// not 3309 bytes or public key is not 1952 bytes). Parse failures of
+    /// otherwise well-sized inputs return 0 from the host function instead of
+    /// aborting.
+    MlDsaVerifyInvalidInput {
         msg: String,
     },
     // Invalid input to bls12381 family of functions
@@ -451,6 +493,7 @@ impl fmt::Display for PrepareError {
             TooManyParamsPerContract => "Too many function parameters in the contract",
             TooManyParamsPerFunction => "Too many parameters in a single function",
             OperandStackTooLarge => "A function uses too much operand stack.",
+            TooManyGlobals => "Too many globals declared in the contract.",
         })
     }
 }
@@ -463,9 +506,6 @@ impl fmt::Display for FunctionCallError {
             FunctionCallError::HostError(e) => e.fmt(f),
             FunctionCallError::LinkError { msg } => write!(f, "{}", msg),
             FunctionCallError::LoadingError { msg } => write!(f, "Loading error: {}", msg),
-            FunctionCallError::WasmUnknownError { msg } => {
-                write!(f, "Unknown error during contract execution: {}", msg)
-            }
             FunctionCallError::WasmTrap(trap) => write!(f, "WebAssembly trap: {}", trap),
         }
     }
@@ -576,6 +616,12 @@ impl std::fmt::Display for HostError {
             ProhibitedInView { method_name } => {
                 write!(f, "{} is not allowed in view calls", method_name)
             }
+            ProhibitedInExternalCall { method_name } => {
+                write!(f, "{} is not allowed in external contract calls", method_name)
+            }
+            DepositInExternalCall => {
+                write!(f, "External contract calls cannot have an attached deposit")
+            }
             NumberOfLogsExceeded { limit } => {
                 write!(f, "The number of logs will exceed the limit {}", limit)
             }
@@ -618,6 +664,9 @@ impl std::fmt::Display for HostError {
             }
             P256VerifyInvalidInput { msg } => {
                 write!(f, "P256 signature verification error: {}", msg)
+            }
+            MlDsaVerifyInvalidInput { msg } => {
+                write!(f, "ML-DSA-65 signature verification error: {}", msg)
             }
             BLS12381InvalidInput { msg } => write!(f, "BLS12-381 invalid input: {}", msg),
             YieldPayloadLength { length, limit } => write!(
@@ -700,8 +749,47 @@ impl<T: Any + Eq + Sized + Send + Sync> AnyEq for T {
 #[cfg(test)]
 mod tests {
     use crate::logic::errors::{
-        CompilationError, FunctionCallError, MethodResolveError, PrepareError,
+        CompilationError, FunctionCallError, MAX_WASMTIME_COMPILATION_ERROR_MESSAGE_SIZE,
+        MethodResolveError, PrepareError, TRUNCATED_WASMTIME_COMPILATION_ERROR_SUFFIX,
+        truncate_wasmtime_compilation_error_message,
     };
+
+    /// Generate "{prefix}{é}{suffix}", then apply error truncation.
+    /// Assert the truncated output is exactly `expected_truncated_len` bytes.
+    ///
+    /// The generated input consists of `prefix_len` ascii characters plus one 2-byte
+    /// character plus `suffix_len` ascii characters, to test UTF-8 character boundaries.
+    #[track_caller]
+    fn check_wasmtime_compilation_error_message_truncation(
+        prefix_len: usize,
+        suffix_len: usize,
+        expected_truncated_len: usize,
+    ) {
+        let input = format!("{}é{}", "x".repeat(prefix_len), "x".repeat(suffix_len));
+        assert_eq!(
+            truncate_wasmtime_compilation_error_message(&input).len(),
+            expected_truncated_len
+        );
+    }
+
+    #[test]
+    fn test_wasmtime_compilation_error_message_truncation() {
+        let max_size = MAX_WASMTIME_COMPILATION_ERROR_MESSAGE_SIZE;
+
+        // No truncation expected, the added é fits.
+        check_wasmtime_compilation_error_message_truncation(max_size - 2, 0, max_size);
+
+        // A two-byte character makes this message exceed the limit by one byte.
+        check_wasmtime_compilation_error_message_truncation(max_size - 1, 0, max_size);
+
+        // The initial truncation position is inside a UTF-8 character. Truncation must back up.
+        let suffix = TRUNCATED_WASMTIME_COMPILATION_ERROR_SUFFIX;
+        check_wasmtime_compilation_error_message_truncation(
+            max_size - suffix.len() - 1,
+            suffix.len() + 1,
+            max_size - 1,
+        );
+    }
 
     #[test]
     fn test_display() {

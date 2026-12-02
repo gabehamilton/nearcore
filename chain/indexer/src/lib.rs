@@ -88,6 +88,15 @@ pub struct IndexerConfig {
     pub finality: Finality,
     /// Tells whether to validate the genesis file before starting
     pub validate_genesis: bool,
+    /// When `true`, a block whose `StreamerMessage` still fails to build after
+    /// `MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS` retries - for example because a
+    /// receipt it references is not available in the node's storage - is skipped
+    /// with an error log instead of terminating the streamer.
+    ///
+    /// This is meant for best-effort consumers such as the traffic generator
+    /// (the `mirror` tool), where dropping the occasional block is preferable to
+    /// crashing the node.
+    pub skip_broken_blocks: bool,
 }
 
 impl IndexerConfig {
@@ -182,7 +191,7 @@ impl Indexer {
 }
 
 /// Function that initializes configs for the node which
-/// accepts `InitConfigWrapper` and calls original `init_configs` from `neard`
+/// accepts `InitConfigArgs` and calls original `init_configs` from `neard`
 pub fn indexer_init_configs(
     dir: &std::path::PathBuf,
     params: InitConfigArgs,
@@ -202,6 +211,5 @@ pub fn indexer_init_configs(
         params.download_config_url.as_deref(),
         params.boot_nodes.as_deref(),
         params.max_gas_burnt_view,
-        None,
     )
 }

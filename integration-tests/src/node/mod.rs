@@ -25,9 +25,6 @@ mod process_node;
 mod runtime_node;
 mod thread_node;
 
-pub const TEST_BLOCK_FETCH_LIMIT: u64 = 5;
-pub const TEST_BLOCK_MAX_SIZE: u32 = 1000;
-
 pub fn configure_chain_spec() -> Genesis {
     Genesis::test(vec![alice_account(), bob_account()], 2)
 }
@@ -162,9 +159,11 @@ pub fn create_nodes_from_seeds(seeds: Vec<String>) -> Vec<NodeConfig> {
             if let StateRecord::Account { account_id, account } = record {
                 if account_id == &seed {
                     found_account_record = true;
-                    account.set_contract(AccountContract::Local(
-                        *ContractCode::new(code.to_vec(), None).hash(),
-                    ));
+                    account
+                        .set_contract(AccountContract::Local(
+                            *ContractCode::new(code.to_vec(), None).hash(),
+                        ))
+                        .unwrap();
                 }
             }
         }

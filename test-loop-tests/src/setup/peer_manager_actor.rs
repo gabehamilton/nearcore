@@ -7,19 +7,23 @@ use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::{Clock, Duration};
 use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::{Block, BlockHeader};
+use near_chain_configs::TrackedShardsConfig;
 use near_client::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
 use near_client::{BlockApproval, BlockResponse, SetNetworkInfo};
 use near_network::client::{
     BlockHeadersRequest, BlockHeadersResponse, BlockRequest, ChunkEndorsementMessage,
     EpochSyncRequestMessage, EpochSyncResponseMessage, OptimisticBlockMessage, ProcessTxRequest,
-    ProcessTxResponse, SpiceChunkEndorsementMessage,
+    ProcessTxResponse, SpiceChunkEndorsementMessage, StateRequestHeader, StateRequestPart,
+    StateRequestResponse, StateRequestUpdate, StateRequestUpdateMessage,
 };
+use near_network::concurrency::outgoing_queue_limiter::OutgoingPermit;
+use near_network::recv_permit::RecvMessagePermit;
 use near_network::shards_manager::ShardsManagerRequestFromNetwork;
 use near_network::spice::data_distribution::{
     SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
     SpiceContractCodeResponseMessage,
 };
-use near_network::spice::data_distribution::{SpiceIncomingPartialData, SpicePartialDataRequest};
+use near_network::spice::data_distribution::{SpiceDataRequestMessage, SpiceIncomingPartialData};
 use near_network::state_witness::{
     ChunkContractAccessesMessage, ChunkStateWitnessAckMessage, ContractCodeRequestMessage,
     ContractCodeResponseMessage, PartialEncodedContractDeploysMessage,
@@ -27,17 +31,22 @@ use near_network::state_witness::{
     PartialWitnessSenderForNetwork,
 };
 use near_network::types::{
-    HighestHeightPeerInfo, NetworkInfo, NetworkRequests, NetworkResponses, PeerInfo,
-    PeerManagerMessageRequest, PeerManagerMessageResponse, ReasonForBan, SetChainInfo,
-    StateSyncEvent, Tier3Request,
+    BlockInfo, ConnectedPeerInfo, FullPeerInfo, NetworkInfo, NetworkRequests, NetworkResponses,
+    PeerChainInfo, PeerInfo, PeerManagerMessageRequest, PeerManagerMessageResponse, PeerType,
+    ReasonForBan, SetChainInfo, SnapshotHostEvent, StateRequestSenderForNetwork, Tier3Request,
 };
 use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
-use near_primitives::types::AccountId;
+use near_primitives::state_sync::{PartOrHeader, StateRequestAck, StateRequestAckBody};
+use near_primitives::types::{AccountId, BlockHeight, ShardId};
 use parking_lot::{Mutex, MutexGuard};
-use std::collections::{HashMap, HashSet, hash_map};
+use rand::SeedableRng;
+use rand::seq::SliceRandom;
+use rand_chacha::ChaCha20Rng;
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Subset of ClientSenderForNetwork required for the TestLoop network.
@@ -51,6 +60,7 @@ pub struct ClientSenderForTestLoopNetwork {
     pub epoch_sync_response: Sender<EpochSyncResponseMessage>,
     pub optimistic_block_receiver: Sender<SpanWrapped<OptimisticBlockMessage>>,
     pub network_info: AsyncSender<SpanWrapped<SetNetworkInfo>, ()>,
+    pub state_request_update: AsyncSender<SpanWrapped<StateRequestUpdateMessage>, ()>,
 }
 
 #[derive(Clone, MultiSend, MultiSenderFrom)]
@@ -73,7 +83,7 @@ pub struct ViewClientSenderForTestLoopNetwork {
 pub struct SpiceDataDistributorSenderForTestLoopNetwork {
     pub receipts: Sender<SpiceDistributorOutgoingReceipts>,
     pub incoming_data: Sender<SpiceIncomingPartialData>,
-    pub data_requests: Sender<SpicePartialDataRequest>,
+    pub data_requests: Sender<SpiceDataRequestMessage>,
     pub contract_accesses: Sender<SpiceChunkContractAccessesMessage>,
     pub contract_code_request: Sender<SpiceContractCodeRequestMessage>,
     pub contract_code_response: Sender<SpiceContractCodeResponseMessage>,
@@ -97,6 +107,10 @@ pub enum HandlerResult {
 }
 
 pub type NetworkRequestHandler = Box<dyn Fn(NetworkRequests) -> HandlerResult>;
+
+/// Sees every outgoing request without consuming it, so several observers coexist and none of them
+/// competes with the handlers above.
+pub type NetworkRequestObserver = Box<dyn Fn(&NetworkRequests)>;
 
 /// A custom actor for the TestLoop framework that can be used to send network messages across clients
 /// in a multi-node test.
@@ -123,11 +137,13 @@ pub type NetworkRequestHandler = Box<dyn Fn(NetworkRequests) -> HandlerResult>;
 /// - Override handler to modify data and simulate malicious behavior.
 pub struct TestLoopPeerManagerActor {
     handlers: Vec<NetworkRequestHandler>,
+    observers: Vec<NetworkRequestObserver>,
 
+    clock: Clock,
     client_sender: ClientSenderForTestLoopNetwork,
     shared_state: TestLoopNetworkSharedState,
     genesis_id: GenesisId,
-    last_block_headers: HashMap<PeerInfo, BlockHeader>,
+    last_block_headers: BTreeMap<PeerInfo, BlockHeader>,
 }
 
 impl Actor for TestLoopPeerManagerActor {
@@ -140,12 +156,12 @@ impl Actor for TestLoopPeerManagerActor {
 impl Handler<TestLoopNetworkBlockInfo> for TestLoopPeerManagerActor {
     fn handle(&mut self, msg: TestLoopNetworkBlockInfo) {
         match self.last_block_headers.entry(msg.peer) {
-            hash_map::Entry::Occupied(entry) => {
+            btree_map::Entry::Occupied(entry) => {
                 if entry.get().height() <= msg.block_header.height() {
                     *entry.into_mut() = msg.block_header;
                 }
             }
-            hash_map::Entry::Vacant(entry) => {
+            btree_map::Entry::Vacant(entry) => {
                 entry.insert(msg.block_header);
             }
         }
@@ -168,20 +184,36 @@ impl TestLoopPeerManagerActor {
             network_message_to_view_client_handler(
                 account_id.clone(),
                 shared_state.clone(),
-                future_spawner,
+                future_spawner.clone(),
             ),
             network_message_to_partial_witness_handler(&account_id, shared_state.clone()),
-            network_message_to_shards_manager_handler(clock, &account_id, shared_state.clone()),
-            network_message_to_state_snapshot_handler(),
+            network_message_to_shards_manager_handler(
+                clock.clone(),
+                &account_id,
+                shared_state.clone(),
+            ),
+            network_message_to_state_sync_handler(
+                &account_id,
+                shared_state.clone(),
+                future_spawner,
+            ),
             network_message_to_spice_data_distributor_handler(&account_id, shared_state.clone()),
         ];
         Self {
             handlers,
+            observers: Vec::new(),
+            clock,
             client_sender,
             shared_state: shared_state.clone(),
             genesis_id,
-            last_block_headers: HashMap::new(),
+            last_block_headers: BTreeMap::new(),
         }
+    }
+
+    /// Register an observer of every outgoing request. Observers run before the handlers and cannot
+    /// consume a request, so registering one never changes which handler takes it.
+    pub fn register_observer(&mut self, observer: NetworkRequestObserver) {
+        self.observers.push(observer);
     }
 
     /// Register a new handler to override the default handlers.
@@ -198,18 +230,32 @@ impl TestLoopPeerManagerActor {
     ) {
         // Some tests (especially the ones having to do with sync) need NetworkInfo to be up to
         // date to work properly. That's why we're sending it periodically here.
+        let now = self.clock.now();
         let future = self.client_sender.send_async(
             SetNetworkInfo(NetworkInfo {
-                highest_height_peers: self
+                connected_peers: self
                     .last_block_headers
                     .iter()
-                    .map(|(peer_info, header)| HighestHeightPeerInfo {
-                        archival: self.shared_state.is_peer_archival(&peer_info.id),
-                        genesis_id: self.genesis_id.clone(),
-                        highest_block_hash: *header.hash(),
-                        highest_block_height: header.height(),
-                        tracked_shards: vec![],
-                        peer_info: peer_info.clone(),
+                    .map(|(peer_info, header)| ConnectedPeerInfo {
+                        full_peer_info: FullPeerInfo {
+                            peer_info: peer_info.clone(),
+                            chain_info: PeerChainInfo {
+                                genesis_id: self.genesis_id.clone(),
+                                last_block: Some(BlockInfo {
+                                    height: header.height(),
+                                    hash: *header.hash(),
+                                }),
+                                tracked_shards: vec![],
+                                archival: self.shared_state.is_peer_archival(&peer_info.id),
+                            },
+                        },
+                        received_bytes_per_sec: 0,
+                        sent_bytes_per_sec: 0,
+                        last_time_peer_requested: now,
+                        last_time_received_message: now,
+                        connection_established_time: now,
+                        peer_type: PeerType::Outbound,
+                        nonce: 0,
                     })
                     .collect(),
                 ..NetworkInfo::default()
@@ -230,20 +276,39 @@ impl TestLoopPeerManagerActor {
 #[derive(Clone)]
 pub struct TestLoopNetworkSharedState(Arc<Mutex<TestLoopNetworkSharedStateInner>>);
 
+/// Broadcast blocks withheld from one account, with a count of how many were withheld.
+struct SuppressedBlockDelivery {
+    heights: Range<BlockHeight>,
+    count: usize,
+}
+
 struct TestLoopNetworkSharedStateInner {
-    account_to_peer_id: HashMap<AccountId, PeerId>,
-    senders: HashMap<PeerId, Arc<OneClientSenders>>,
+    account_to_peer_id: BTreeMap<AccountId, PeerId>,
+    senders: BTreeMap<PeerId, Arc<OneClientSenders>>,
     // Everything sent using these senders should be dropped.
     drop_events_senders: Arc<OneClientSenders>,
-    route_back: HashMap<CryptoHash, PeerId>,
-    disallowed_peer_links: HashMap<PeerId, HashSet<PeerId>>,
-    archival_peer_ids: HashSet<PeerId>,
+    route_back: BTreeMap<CryptoHash, PeerId>,
+    disallowed_peer_links: BTreeMap<PeerId, BTreeSet<PeerId>>,
+    suppressed_block_recipients: BTreeMap<AccountId, SuppressedBlockDelivery>,
+    archival_peer_ids: BTreeSet<PeerId>,
+    /// Peers that accept every message and never answer, the way a peer
+    /// advertising a false height does. No node stands behind them, so any peer
+    /// id outside this set that reaches `senders_for_peer` is a test bug.
+    unresponsive_peer_ids: BTreeSet<PeerId>,
+    /// Per-account tracked-shards config, populated when a client is added.
+    tracked_shards_config: BTreeMap<AccountId, TrackedShardsConfig>,
+    /// Per-shard set of accounts advertising a state snapshot; ordered for
+    /// deterministic peer selection.
+    snapshot_hosts: BTreeMap<ShardId, BTreeSet<AccountId>>,
+    /// Seeded so that peer selection in state sync is deterministic across runs.
+    snapshot_host_rng: ChaCha20Rng,
 }
 
 /// Senders available for the networking layer, for one node in the test loop.
 pub(crate) struct OneClientSenders {
     pub(crate) client_sender: ClientSenderForTestLoopNetwork,
     pub(crate) view_client_sender: ViewClientSenderForTestLoopNetwork,
+    pub(crate) state_request_sender: StateRequestSenderForNetwork,
     rpc_handler_sender: TxRequestHandleSenderForTestLoopNetwork,
     chunk_endorsement_handler_sender: ChunkEndorsementSenderForTestLoopNetwork,
     partial_witness_sender: PartialWitnessSenderForNetwork,
@@ -274,6 +339,7 @@ fn to_drop_events_senders(s: TestLoopSender<UnreachableActor>) -> Arc<OneClientS
     Arc::new(OneClientSenders {
         client_sender: s.clone().into_multi_sender(),
         view_client_sender: s.clone().into_multi_sender(),
+        state_request_sender: s.clone().into_multi_sender(),
         rpc_handler_sender: s.clone().into_multi_sender(),
         chunk_endorsement_handler_sender: s.clone().into_multi_sender(),
         partial_witness_sender: s.clone().into_multi_sender(),
@@ -287,22 +353,28 @@ fn to_drop_events_senders(s: TestLoopSender<UnreachableActor>) -> Arc<OneClientS
 impl TestLoopNetworkSharedState {
     pub fn new(unreachable_actor_sender: TestLoopSender<UnreachableActor>) -> Self {
         let inner = TestLoopNetworkSharedStateInner {
-            account_to_peer_id: HashMap::new(),
-            senders: HashMap::new(),
+            account_to_peer_id: BTreeMap::new(),
+            senders: BTreeMap::new(),
             drop_events_senders: to_drop_events_senders(unreachable_actor_sender),
-            route_back: HashMap::new(),
-            disallowed_peer_links: HashMap::new(),
-            archival_peer_ids: HashSet::new(),
+            route_back: BTreeMap::new(),
+            disallowed_peer_links: BTreeMap::new(),
+            suppressed_block_recipients: BTreeMap::new(),
+            archival_peer_ids: BTreeSet::new(),
+            unresponsive_peer_ids: BTreeSet::new(),
+            tracked_shards_config: BTreeMap::new(),
+            snapshot_hosts: BTreeMap::new(),
+            snapshot_host_rng: ChaCha20Rng::seed_from_u64(0),
         };
         Self(Arc::new(Mutex::new(inner)))
     }
 
-    pub fn add_client<'a, D>(&self, data: &'a D)
+    pub fn add_client<'a, D>(&self, data: &'a D, tracked_shards_config: TrackedShardsConfig)
     where
         AccountId: From<&'a D>,
         PeerId: From<&'a D>,
         ClientSenderForTestLoopNetwork: From<&'a D>,
         ViewClientSenderForTestLoopNetwork: From<&'a D>,
+        StateRequestSenderForNetwork: From<&'a D>,
         TxRequestHandleSenderForTestLoopNetwork: From<&'a D>,
         ChunkEndorsementSenderForTestLoopNetwork: From<&'a D>,
         PartialWitnessSenderForNetwork: From<&'a D>,
@@ -315,12 +387,13 @@ impl TestLoopNetworkSharedState {
         let peer_id = PeerId::from(data);
 
         let mut guard = self.0.lock();
-        guard.account_to_peer_id.insert(account_id, peer_id.clone());
+        guard.account_to_peer_id.insert(account_id.clone(), peer_id.clone());
         guard.senders.insert(
             peer_id,
             Arc::new(OneClientSenders {
                 client_sender: ClientSenderForTestLoopNetwork::from(data),
                 view_client_sender: ViewClientSenderForTestLoopNetwork::from(data),
+                state_request_sender: StateRequestSenderForNetwork::from(data),
                 rpc_handler_sender: TxRequestHandleSenderForTestLoopNetwork::from(data),
                 chunk_endorsement_handler_sender: ChunkEndorsementSenderForTestLoopNetwork::from(
                     data,
@@ -334,6 +407,7 @@ impl TestLoopNetworkSharedState {
                 spice_core_writer_sender: Sender::<SpiceChunkEndorsementMessage>::from(data),
             }),
         );
+        guard.tracked_shards_config.insert(account_id, tracked_shards_config);
     }
 
     /// Stops processing of requests from `from` peer to `to` peer.
@@ -345,12 +419,72 @@ impl TestLoopNetworkSharedState {
     /// Allows processing of requests between all peers.
     pub fn allow_all_requests(&self) {
         let mut guard = self.0.lock();
-        guard.disallowed_peer_links = HashMap::new();
+        guard.disallowed_peer_links = BTreeMap::new();
+    }
+
+    /// Stops delivery of broadcast blocks to `account_id` while the height is in `heights`.
+    /// Peer height announcements and requested blocks still arrive.
+    pub fn suppress_block_delivery(&self, account_id: &AccountId, heights: Range<BlockHeight>) {
+        let suppressed = SuppressedBlockDelivery { heights, count: 0 };
+        self.0.lock().suppressed_block_recipients.insert(account_id.clone(), suppressed);
+    }
+
+    /// How many broadcast blocks were withheld from `account_id`. Lets a test check that its
+    /// height window actually covered the behaviour under test.
+    pub fn suppressed_block_count(&self, account_id: &AccountId) -> usize {
+        let guard = self.0.lock();
+        guard.suppressed_block_recipients.get(account_id).map_or(0, |s| s.count)
+    }
+
+    fn is_block_delivery_suppressed(&self, account_id: &AccountId, height: BlockHeight) -> bool {
+        let guard = self.0.lock();
+        guard
+            .suppressed_block_recipients
+            .get(account_id)
+            .is_some_and(|s| s.heights.contains(&height))
+    }
+
+    fn count_suppressed_block(&self, account_id: &AccountId) {
+        let mut guard = self.0.lock();
+        if let Some(suppressed) = guard.suppressed_block_recipients.get_mut(account_id) {
+            suppressed.count += 1;
+        }
     }
 
     pub(crate) fn account_to_peer_id(&self, account_id: &AccountId) -> PeerId {
         let guard = self.0.lock();
         guard.account_to_peer_id.get(account_id).unwrap().clone()
+    }
+
+    /// Check whether the given account's peer is marked as archival.
+    fn is_account_archival(&self, account_id: &AccountId) -> bool {
+        let guard = self.0.lock();
+        guard
+            .account_to_peer_id
+            .get(account_id)
+            .is_some_and(|peer_id| guard.archival_peer_ids.contains(peer_id))
+    }
+
+    /// Returns true if `account_id` is archival and tracks `shard_id` per its
+    /// `tracked_shards_config`. Variants that depend on the epoch layout
+    /// (`Accounts`, `Schedule`, `ShadowValidator`) are not implemented for now.
+    fn archival_account_tracks_shard(&self, account_id: &AccountId, shard_id: ShardId) -> bool {
+        let guard = self.0.lock();
+        let Some(peer_id) = guard.account_to_peer_id.get(account_id) else { return false };
+        if !guard.archival_peer_ids.contains(peer_id) {
+            return false;
+        }
+        let Some(config) = guard.tracked_shards_config.get(account_id) else { return false };
+        match config {
+            TrackedShardsConfig::AllShards => true,
+            TrackedShardsConfig::Shards(uids) => uids.iter().any(|uid| uid.shard_id() == shard_id),
+            TrackedShardsConfig::NoShards => false,
+            // Variants that depend on the current epoch layout can't be
+            // resolved without the epoch manager
+            TrackedShardsConfig::ShadowValidator(_)
+            | TrackedShardsConfig::Accounts(_)
+            | TrackedShardsConfig::Schedule(_) => unimplemented!(),
+        }
     }
 
     fn is_peer_link_disallowed(
@@ -374,6 +508,25 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
+    /// The recipients a message from `origin` reaches, dropping the ones behind a severed link. For
+    /// handlers that deliver messages themselves instead of going through `senders_for_account`.
+    pub(crate) fn reachable_from(
+        &self,
+        origin: &AccountId,
+        recipients: &HashSet<AccountId>,
+    ) -> Vec<AccountId> {
+        let guard = self.0.lock();
+        let origin_peer_id = &guard.account_to_peer_id[origin];
+        recipients
+            .iter()
+            .filter(|recipient| {
+                let peer_id = &guard.account_to_peer_id[*recipient];
+                !Self::is_peer_link_disallowed(&guard, origin_peer_id, peer_id)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn senders_for_peer(
         &self,
         origin: &PeerId,
@@ -381,6 +534,20 @@ impl TestLoopNetworkSharedState {
     ) -> Arc<OneClientSenders> {
         let guard = self.0.lock();
         if Self::is_peer_link_disallowed(&guard, origin, peer_id) {
+            return guard.drop_events_senders.clone();
+        }
+        if guard.unresponsive_peer_ids.contains(peer_id) {
+            return guard.drop_events_senders.clone();
+        }
+        guard.senders.get(peer_id).unwrap().clone()
+    }
+
+    /// Returns senders for the given peer without checking disallowed links.
+    /// Used for state sync which in production uses routed messages that can
+    /// traverse multiple hops and bypass direct connectivity restrictions.
+    fn senders_for_peer_direct(&self, peer_id: &PeerId) -> Arc<OneClientSenders> {
+        let guard = self.0.lock();
+        if guard.unresponsive_peer_ids.contains(peer_id) {
             return guard.drop_events_senders.clone();
         }
         guard.senders.get(peer_id).unwrap().clone()
@@ -407,6 +574,10 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
+    pub fn mark_unresponsive(&self, peer_id: &PeerId) {
+        self.0.lock().unresponsive_peer_ids.insert(peer_id.clone());
+    }
+
     pub fn mark_archival(&self, peer_id: &PeerId) {
         self.0.lock().archival_peer_ids.insert(peer_id.clone());
     }
@@ -420,18 +591,51 @@ impl TestLoopNetworkSharedState {
         let account_ids = guard.account_to_peer_id.keys().cloned().collect_vec();
         account_ids
     }
+
+    /// Register an account as having a state snapshot for the given shards.
+    fn register_snapshot_host(&self, account_id: &AccountId, shards: &[ShardId]) {
+        let mut guard = self.0.lock();
+        for &shard_id in shards {
+            guard.snapshot_hosts.entry(shard_id).or_default().insert(account_id.clone());
+        }
+    }
+
+    /// Select a random snapshot host for the given shard.
+    fn select_snapshot_host(
+        &self,
+        requesting_account: &AccountId,
+        shard_id: ShardId,
+    ) -> Option<PeerId> {
+        let mut guard = self.0.lock();
+        let guard = &mut *guard;
+        let hosts = guard.snapshot_hosts.get(&shard_id)?;
+        // BTreeSet iteration is sorted, giving deterministic ordering across runs.
+        let eligible: Vec<_> = hosts.iter().filter(|a| *a != requesting_account).collect();
+        let host = eligible.choose(&mut guard.snapshot_host_rng)?;
+        Some(guard.account_to_peer_id[*host].clone())
+    }
 }
 
 impl Handler<SetChainInfo> for TestLoopPeerManagerActor {
     fn handle(&mut self, _msg: SetChainInfo) {}
 }
 
-impl Handler<StateSyncEvent> for TestLoopPeerManagerActor {
-    fn handle(&mut self, _msg: StateSyncEvent) {}
-}
-
 impl Handler<Tier3Request> for TestLoopPeerManagerActor {
     fn handle(&mut self, _msg: Tier3Request) {}
+}
+
+impl Handler<near_network::types::NetworkRequestWithPermit> for TestLoopPeerManagerActor {
+    fn handle(&mut self, msg: near_network::types::NetworkRequestWithPermit) {
+        // Test-loop has no real outgoing-queue limiter; the permit is
+        // discarded. Forward the inner request through the existing
+        // PeerManagerMessageRequest dispatch so request-handler hooks
+        // (NetworkRequests) see it.
+        let near_network::types::NetworkRequestWithPermit { request, permit: _ } = msg;
+        Handler::<PeerManagerMessageRequest, PeerManagerMessageResponse>::handle(
+            self,
+            PeerManagerMessageRequest::NetworkRequests(request),
+        );
+    }
 }
 
 impl Handler<PeerManagerMessageRequest> for TestLoopPeerManagerActor {
@@ -445,6 +649,10 @@ impl Handler<PeerManagerMessageRequest, PeerManagerMessageResponse> for TestLoop
         let PeerManagerMessageRequest::NetworkRequests(request) = msg else {
             panic!("Unexpected message: {:?}", msg);
         };
+
+        for observer in &self.observers {
+            observer(&request);
+        }
 
         // Iterate over the handlers in reverse order to allow for overriding the default handlers.
         let mut request = Some(request);
@@ -478,15 +686,19 @@ fn network_message_to_client_handler(
 
                 let senders = shared_state.senders_for_account(&my_account_id, &account_id);
 
-                let future = senders.client_sender.send_async(
-                    BlockResponse {
-                        block: block.clone(),
-                        peer_id: my_peer_id.clone(),
-                        was_requested: false,
-                    }
-                    .span_wrap(),
-                );
-                drop(future);
+                if shared_state.is_block_delivery_suppressed(&account_id, block.header().height()) {
+                    shared_state.count_suppressed_block(&account_id);
+                } else {
+                    let future = senders.client_sender.send_async(
+                        BlockResponse {
+                            block: block.clone(),
+                            peer_id: my_peer_id.clone(),
+                            was_requested: false,
+                        }
+                        .span_wrap(),
+                    );
+                    drop(future);
+                }
 
                 senders.peer_manager_sender.send(TestLoopNetworkBlockInfo {
                     peer: PeerInfo {
@@ -508,6 +720,7 @@ fn network_message_to_client_handler(
                 let msg = OptimisticBlockMessage {
                     optimistic_block: optimistic_block.clone(),
                     from_peer: my_peer_id.clone(),
+                    recv_permit: RecvMessagePermit::none(),
                 }
                 .span_wrap();
                 let _ = shared_state
@@ -554,24 +767,30 @@ fn network_message_to_client_handler(
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .spice_core_writer_sender
-                .send(SpiceChunkEndorsementMessage(endorsement));
+                .send(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::EpochSyncRequest { peer_id } => {
             let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
             assert_ne!(peer_id, my_peer_id, "Sending message to self not supported.");
-            shared_state
-                .senders_for_peer(&my_peer_id, &peer_id)
-                .client_sender
-                .send(EpochSyncRequestMessage { from_peer: my_peer_id });
+            shared_state.senders_for_peer(&my_peer_id, &peer_id).client_sender.send(
+                EpochSyncRequestMessage {
+                    from_peer: my_peer_id,
+                    recv_permit: RecvMessagePermit::none(),
+                    response_permit: OutgoingPermit::fake_for_test(),
+                },
+            );
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::EpochSyncResponse { peer_id, proof } => {
             let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
-            shared_state
-                .senders_for_peer(&my_peer_id, &peer_id)
-                .client_sender
-                .send(EpochSyncResponseMessage { from_peer: my_peer_id, proof });
+            shared_state.senders_for_peer(&my_peer_id, &peer_id).client_sender.send(
+                EpochSyncResponseMessage {
+                    from_peer: my_peer_id,
+                    proof,
+                    recv_permit: RecvMessagePermit::none(),
+                },
+            );
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::BanPeer { peer_id, ban_reason } => {
@@ -585,12 +804,6 @@ fn network_message_to_client_handler(
             );
             shared_state.disallow_requests(my_peer_id.clone(), peer_id.clone());
             shared_state.disallow_requests(peer_id, my_peer_id);
-            HandlerResult::Handled(NetworkResponses::NoResponse)
-        }
-        NetworkRequests::StateRequestHeader { .. } => {
-            HandlerResult::Handled(NetworkResponses::NoResponse)
-        }
-        NetworkRequests::StateRequestPart { .. } => {
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         _ => HandlerResult::Unhandled(request),
@@ -612,7 +825,9 @@ fn network_message_to_view_client_handler(
                 .view_client_sender
                 .send_async(BlockHeadersRequest(hashes));
             future_spawner.spawn("wait for ViewClient to handle BlockHeadersRequest", async move {
-                let response = future.await.unwrap().unwrap();
+                let Ok(Some(response)) = future.await else {
+                    return;
+                };
                 let future =
                     responder.send_async(BlockHeadersResponse(response, peer_id).span_wrap());
                 drop(future);
@@ -628,10 +843,11 @@ fn network_message_to_view_client_handler(
                 .view_client_sender
                 .send_async(BlockRequest(hash));
             future_spawner.spawn("wait for ViewClient to handle BlockRequest", async move {
-                let Some(response) = future.await.unwrap() else {
-                    // The peer may have GC'd this block. In production, the
-                    // requester would simply not receive a response and retry
-                    // with another peer. Mimic that by silently dropping.
+                // `Err` means the link to the peer is dropped, which is how a ban is modelled;
+                // `Ok(None)` means the peer may have GC'd this block. In production the
+                // requester simply receives no response and retries with another peer, so
+                // mimic that by silently dropping in both cases.
+                let Ok(Some(response)) = future.await else {
                     return;
                 };
                 let future = responder.send_async(
@@ -656,7 +872,7 @@ fn network_message_to_partial_witness_handler(
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .partial_witness_sender
-                .send(ChunkStateWitnessAckMessage(witness_ack));
+                .send(ChunkStateWitnessAckMessage(witness_ack, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
 
@@ -665,7 +881,10 @@ fn network_message_to_partial_witness_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &target)
                     .partial_witness_sender
-                    .send(PartialEncodedStateWitnessMessage(partial_witness));
+                    .send(PartialEncodedStateWitnessMessage(
+                        partial_witness,
+                        RecvMessagePermit::none(),
+                    ));
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -674,7 +893,10 @@ fn network_message_to_partial_witness_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &target)
                     .partial_witness_sender
-                    .send(PartialEncodedStateWitnessForwardMessage(partial_witness.clone()));
+                    .send(PartialEncodedStateWitnessForwardMessage(
+                        partial_witness.clone(),
+                        RecvMessagePermit::none(),
+                    ));
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -683,7 +905,10 @@ fn network_message_to_partial_witness_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &target)
                     .partial_witness_sender
-                    .send(ChunkContractAccessesMessage(accesses.clone()));
+                    .send(ChunkContractAccessesMessage(
+                        accesses.clone(),
+                        RecvMessagePermit::none(),
+                    ));
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -691,14 +916,14 @@ fn network_message_to_partial_witness_handler(
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .partial_witness_sender
-                .send(ContractCodeRequestMessage(request));
+                .send(ContractCodeRequestMessage(request, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::ContractCodeResponse(target, response) => {
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .partial_witness_sender
-                .send(ContractCodeResponseMessage(response));
+                .send(ContractCodeResponseMessage(response, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::PartialEncodedContractDeploys(accounts, deploys) => {
@@ -706,7 +931,10 @@ fn network_message_to_partial_witness_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &account)
                     .partial_witness_sender
-                    .send(PartialEncodedContractDeploysMessage(deploys.clone()));
+                    .send(PartialEncodedContractDeploysMessage(
+                        deploys.clone(),
+                        RecvMessagePermit::none(),
+                    ));
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -714,13 +942,103 @@ fn network_message_to_partial_witness_handler(
     })
 }
 
-fn network_message_to_state_snapshot_handler() -> NetworkRequestHandler {
+/// Handles state sync network messages: snapshot host advertisements and
+/// state part/header requests. State sync uses routed messages in production
+/// that can traverse multiple hops, so we bypass the peer blocklist via
+/// `senders_for_peer_direct` to simulate this relay behavior.
+fn network_message_to_state_sync_handler(
+    my_account_id: &AccountId,
+    shared_state: TestLoopNetworkSharedState,
+    future_spawner: Arc<dyn FutureSpawner>,
+) -> NetworkRequestHandler {
+    let my_account_id = my_account_id.clone();
     Box::new(move |request| match request {
-        NetworkRequests::SnapshotHostEvent { .. } => {
+        NetworkRequests::SnapshotHostEvent(event) => {
+            match event {
+                SnapshotHostEvent::SnapshotCreated { shards, .. } => {
+                    shared_state.register_snapshot_host(&my_account_id, &shards);
+                }
+                SnapshotHostEvent::ChainProgressed { .. } => {}
+            }
             HandlerResult::Handled(NetworkResponses::NoResponse)
+        }
+        NetworkRequests::StateRequestHeader { shard_id, sync_hash, .. } => {
+            let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
+            let Some(target_peer_id) = shared_state.select_snapshot_host(&my_account_id, shard_id)
+            else {
+                return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
+            };
+
+            let senders = shared_state.senders_for_peer_direct(&target_peer_id);
+            let responder = shared_state.senders_for_peer_direct(&my_peer_id);
+            let response_peer_id = target_peer_id.clone();
+            let request_future = senders
+                .state_request_sender
+                .state_request_header
+                .send_async(StateRequestHeader { shard_id, sync_hash });
+
+            future_spawner.spawn("handle StateRequestHeader", async move {
+                let Ok(response) = request_future.await else {
+                    return;
+                };
+                let update =
+                    state_request_update(response, shard_id, sync_hash, PartOrHeader::Header);
+                let future = responder.client_sender.send_async(
+                    StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
+                );
+                drop(future);
+            });
+
+            HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
+        }
+        NetworkRequests::StateRequestPart { shard_id, sync_hash, part_idx, .. } => {
+            let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
+            let Some(target_peer_id) = shared_state.select_snapshot_host(&my_account_id, shard_id)
+            else {
+                return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
+            };
+
+            let senders = shared_state.senders_for_peer_direct(&target_peer_id);
+            let responder = shared_state.senders_for_peer_direct(&my_peer_id);
+            let response_peer_id = target_peer_id.clone();
+            let request_future = senders
+                .state_request_sender
+                .state_request_part
+                .send_async(StateRequestPart { shard_id, sync_hash, part_idx });
+
+            future_spawner.spawn("handle StateRequestPart", async move {
+                let Ok(response) = request_future.await else {
+                    return;
+                };
+                let part_or_header = PartOrHeader::Part { part_idx };
+                let update = state_request_update(response, shard_id, sync_hash, part_or_header);
+                let future = responder.client_sender.send_async(
+                    StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
+                );
+                drop(future);
+            });
+
+            HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
         }
         _ => HandlerResult::Unhandled(request),
     })
+}
+
+/// The update the network delivers to the requester for the host's answer to a state request.
+fn state_request_update(
+    response: StateRequestResponse,
+    shard_id: ShardId,
+    sync_hash: CryptoHash,
+    part_or_header: PartOrHeader,
+) -> StateRequestUpdate {
+    let body = match response {
+        StateRequestResponse::Respond(state_part_or_header) => {
+            return StateRequestUpdate::State(state_part_or_header.0);
+        }
+        StateRequestResponse::Busy => StateRequestAckBody::Busy,
+        StateRequestResponse::Error => StateRequestAckBody::Error,
+    };
+    StateRequestUpdate::Ack(StateRequestAck { shard_id, sync_hash, part_or_header, body })
 }
 
 fn network_message_to_shards_manager_handler(
@@ -733,12 +1051,34 @@ fn network_message_to_shards_manager_handler(
         NetworkRequests::PartialEncodedChunkRequest { target, request, .. } => {
             let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
             let route_back = shared_state.generate_route_back(&my_peer_id);
-            let target = target.account_id.unwrap();
+            let original_target = target.account_id.unwrap();
+            // When only_archival is set, production's peer manager first tries
+            // archival peers that track the requested shard, and falls back to
+            // the original target account if none does (the second attempt with
+            // `!prefer_peer` in peer_manager_actor.rs sends directly to
+            // `target.account_id`). Mirror that here so an archival-only
+            // routing doesn't drop requests for shards no archival tracks.
+            let target = if target.only_archival
+                && !shared_state.is_account_archival(&original_target)
+            {
+                shared_state
+                    .accounts()
+                    .iter()
+                    .find(|account| {
+                        **account != my_account_id
+                            && shared_state.archival_account_tracks_shard(account, target.shard_id)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| original_target.clone())
+            } else {
+                original_target
+            };
             assert!(target != my_account_id, "Sending message to self not supported.");
             shared_state.senders_for_account(&my_account_id, &target).shards_manager_sender.send(
                 ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                     partial_encoded_chunk_request: request,
                     route_back,
+                    recv_permit: RecvMessagePermit::none(),
                 },
             );
             HandlerResult::Handled(NetworkResponses::NoResponse)
@@ -751,6 +1091,7 @@ fn network_message_to_shards_manager_handler(
                 .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                     partial_encoded_chunk_response: response,
                     received_time: clock.now(),
+                    recv_permit: RecvMessagePermit::none(),
                 });
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -761,6 +1102,7 @@ fn network_message_to_shards_manager_handler(
                 .shards_manager_sender
                 .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(
                     partial_encoded_chunk.into(),
+                    RecvMessagePermit::none(),
                 ));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -769,7 +1111,10 @@ fn network_message_to_shards_manager_handler(
             shared_state
                 .senders_for_account(&my_account_id, &account_id)
                 .shards_manager_sender
-                .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(forward));
+                .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(
+                    forward,
+                    RecvMessagePermit::none(),
+                ));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         _ => HandlerResult::Unhandled(request),
@@ -788,16 +1133,19 @@ fn network_message_to_spice_data_distributor_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &account_id)
                     .spice_data_distributor_actor
-                    .send(SpiceIncomingPartialData { data: partial_data.clone() });
+                    .send(SpiceIncomingPartialData {
+                        data: partial_data.clone(),
+                        recv_permit: RecvMessagePermit::none(),
+                    });
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
-        NetworkRequests::SpicePartialDataRequest { producer, request } => {
+        NetworkRequests::SpiceDataRequest { producer, request } => {
             assert!(producer != my_account_id, "Sending message to self not supported.");
             shared_state
                 .senders_for_account(&my_account_id, &producer)
                 .spice_data_distributor_actor
-                .send(request);
+                .send(SpiceDataRequestMessage { request, recv_permit: RecvMessagePermit::none() });
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::SpiceChunkContractAccesses(targets, accesses) => {
@@ -805,7 +1153,10 @@ fn network_message_to_spice_data_distributor_handler(
                 shared_state
                     .senders_for_account(&my_account_id, &target)
                     .spice_data_distributor_actor
-                    .send(SpiceChunkContractAccessesMessage(accesses.clone()));
+                    .send(SpiceChunkContractAccessesMessage(
+                        accesses.clone(),
+                        RecvMessagePermit::none(),
+                    ));
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
@@ -813,14 +1164,14 @@ fn network_message_to_spice_data_distributor_handler(
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .spice_data_distributor_actor
-                .send(SpiceContractCodeRequestMessage(request));
+                .send(SpiceContractCodeRequestMessage(request, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::SpiceContractCodeResponse(target, response) => {
             shared_state
                 .senders_for_account(&my_account_id, &target)
                 .spice_data_distributor_actor
-                .send(SpiceContractCodeResponseMessage(response));
+                .send(SpiceContractCodeResponseMessage(response, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         _ => HandlerResult::Unhandled(request),

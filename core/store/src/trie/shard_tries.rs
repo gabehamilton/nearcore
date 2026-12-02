@@ -7,16 +7,22 @@ use crate::flat::{FlatHeadHold, FlatStorageManager};
 use crate::trie::TrieRefcountAddition;
 use crate::trie::config::TrieConfig;
 use crate::trie::mem::loading::{apply_deltas_to_memtries, load_trie_from_flat_state_and_delta};
+use crate::trie::mem::metrics::{
+    MEMTRIE_BACKGROUND_LOAD_DELTAS, MEMTRIE_BACKGROUND_LOAD_DURATION,
+    MEMTRIE_BACKGROUND_LOAD_RETRIES, MemtrieBackgroundLoadStatus, reset_background_load_status,
+    set_background_load_status,
+};
 use crate::trie::prefetching_trie_storage::PrefetchingThreadsHandle;
-use crate::trie::trie_storage::{TrieCache, TrieCachingStorage};
+use crate::trie::trie_storage::{
+    NewTrieNodes, TrieCache, TrieCachingStorage, TrieStorageWithNewNodes,
+};
 use crate::{DBCol, PrefetchApi, Store, TrieDBStorage, TrieStorage, metrics};
 use crate::{Trie, TrieChanges, TrieUpdate};
 use itertools::Itertools;
 use near_async::futures::{AsyncComputationSpawner, AsyncComputationSpawnerExt};
-use near_primitives::block::Block;
 use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
-use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::shard_layout::ShardUId;
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::{
     BlockHeight, RawStateChange, RawStateChangesWithTrieKey, StateChangeCause, StateRoot,
@@ -26,13 +32,15 @@ use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::instrument;
 
 /// Result of a background memtrie loading: the loaded memtries and the
 /// flat_head height from which the base state was loaded. The height is needed
 /// so that the finalization catch-up pass can skip deltas already incorporated
-/// into the base state.
-type MemtrieLoadingResult = (MemTries, BlockHeight);
+/// into the base state. The third element is the number of deltas the loader
+/// applied during the background load (reported via `near_memtrie_background_load_deltas`).
+type MemtrieLoadingResult = (MemTries, BlockHeight, usize);
 type MemtrieLoadingReceiver = crossbeam::channel::Receiver<MemtrieLoadingResult>;
 type MemtrieLoadingEntry = (MemtrieLoadingReceiver, FlatHeadHold);
 
@@ -126,6 +134,14 @@ impl ShardTries {
         is_view || self.get_memtries(shard_uid).is_none()
     }
 
+    fn create_storage(&self, shard_uid: ShardUId, is_view: bool) -> Arc<dyn TrieStorage> {
+        if let Some(cache) = self.get_trie_cache_for(shard_uid, is_view) {
+            Arc::new(self.create_caching_storage(cache, shard_uid, is_view))
+        } else {
+            Arc::new(TrieDBStorage::new(self.0.store.clone(), shard_uid))
+        }
+    }
+
     fn get_trie_for_shard_internal(
         &self,
         shard_uid: ShardUId,
@@ -133,12 +149,7 @@ impl ShardTries {
         is_view: bool,
         block_hash: Option<CryptoHash>,
     ) -> Trie {
-        let storage: Arc<dyn TrieStorage> =
-            if let Some(cache) = self.get_trie_cache_for(shard_uid, is_view) {
-                Arc::new(self.create_caching_storage(cache, shard_uid, is_view))
-            } else {
-                Arc::new(TrieDBStorage::new(self.0.store.clone(), shard_uid))
-            };
+        let storage = self.create_storage(shard_uid, is_view);
         let flat_storage_chunk_view = block_hash
             .and_then(|block_hash| self.0.flat_storage_manager.chunk_view(shard_uid, block_hash));
         // Do not use memtries for view queries, for two reasons: memtries do not provide historical state,
@@ -174,6 +185,25 @@ impl ShardTries {
 
     pub fn get_trie_for_shard(&self, shard_uid: ShardUId, state_root: StateRoot) -> Trie {
         self.get_trie_for_shard_internal(shard_uid, state_root, false, None)
+    }
+
+    /// A trie at `new_root`, the state root that applying a chunk led to, before the chunk's
+    /// changes are in the store: it finds the nodes the chunk added in `new_nodes`, and the rest in
+    /// the store as of the chunk's start.
+    ///
+    /// Like the trie that chunk validators replay a chunk on, it has no memtrie and no flat
+    /// storage, so reads go through the trie nodes and record them. A read costs the same gas as
+    /// on the trie of apply, which is what the chunk producer needs to run a call on the state a
+    /// chunk is about to leave.
+    pub fn get_trie_with_new_nodes(
+        &self,
+        shard_uid: ShardUId,
+        new_root: StateRoot,
+        new_nodes: NewTrieNodes,
+    ) -> Trie {
+        let storage = self.create_storage(shard_uid, false);
+        let storage = Arc::new(TrieStorageWithNewNodes::new(new_nodes, storage));
+        Trie::new(storage, new_root, None)
     }
 
     pub fn get_trie_with_block_hash_for_shard(
@@ -436,9 +466,17 @@ impl ShardTries {
     /// FlatHeadHold guards for cancelled shards.
     pub fn retain_memtries(&self, shard_uids: &[ShardUId]) {
         tracing::info!(target: "memtrie", current_memtries = ?self.0.memtries.read().keys(), ?shard_uids, "keeping memtries for shards");
-        self.0.memtries.write().retain(|shard_uid, _| shard_uids.contains(shard_uid));
+        self.0
+            .memtries
+            .write()
+            .extract_if(|shard_uid, _| !shard_uids.contains(shard_uid))
+            .for_each(|(shard_uid, _)| reset_background_load_status(&shard_uid));
         // Dropping removed entries releases the FlatHeadHold guards.
-        self.0.memtries_loading.lock().retain(|shard_uid, _| shard_uids.contains(shard_uid));
+        self.0
+            .memtries_loading
+            .lock()
+            .extract_if(|shard_uid, _| !shard_uids.contains(shard_uid))
+            .for_each(|(shard_uid, _)| reset_background_load_status(&shard_uid));
         tracing::info!(target: "memtrie", ?shard_uids, "memtries retaining complete for shards");
     }
 
@@ -446,6 +484,7 @@ impl ShardTries {
     pub fn unload_memtrie(&self, shard_uid: &ShardUId) {
         tracing::info!(target: "memtrie", ?shard_uid, "unloading trie from memory for shard");
         self.0.memtries.write().remove(shard_uid);
+        reset_background_load_status(shard_uid);
         tracing::info!(target: "memtrie", ?shard_uid, "memtrie unloading complete for shard");
     }
 
@@ -457,7 +496,7 @@ impl ShardTries {
         parallelize: bool,
     ) -> Result<(), StorageError> {
         tracing::info!(target: "memtrie", ?shard_uid, "loading trie to memory for shard");
-        let (memtries, _) = load_trie_from_flat_state_and_delta(
+        let (memtries, _, _) = load_trie_from_flat_state_and_delta(
             &self.0.store.store(),
             *shard_uid,
             state_root,
@@ -539,6 +578,9 @@ impl ShardTries {
         spawner: &dyn AsyncComputationSpawner,
     ) {
         if self.get_memtries(shard_uid).is_some() {
+            // No load needed: surface the no-op so the gauge reflects "already
+            // loaded" instead of leaving no series (or a stale None).
+            set_background_load_status(&shard_uid, MemtrieBackgroundLoadStatus::AlreadyLoaded);
             return;
         }
         let mut pending = self.0.memtries_loading.lock();
@@ -559,22 +601,47 @@ impl ShardTries {
         // the receiver and dropped when loading finishes or is cancelled.
         let hold = flat_storage.hold_flat_head();
         let store = self.0.store.store();
+        let inner = Arc::downgrade(&self.0);
         let (tx, rx) = crossbeam::channel::bounded(1);
+        set_background_load_status(&shard_uid, MemtrieBackgroundLoadStatus::Loading);
+        // Register the entry and release the lock before spawning, so that the spawned
+        // task never contends with this guard (it takes the same lock to update the
+        // status below).
+        pending.insert(shard_uid, (rx, hold));
+        drop(pending);
         spawner.spawn("memtrie_bg_load", move || {
             for _ in 0..MEMTRIE_LOAD_MAX_RETRIES {
+                let start = Instant::now();
                 match load_trie_from_flat_state_and_delta(&store, shard_uid, None, false) {
                     Ok(result) => {
+                        MEMTRIE_BACKGROUND_LOAD_DURATION
+                            .with_label_values(&[shard_uid.to_string().as_str(), "load"])
+                            .observe(start.elapsed().as_secs_f64());
                         _ = tx.send(result);
+                        // Update the status under the map lock and only while this load is
+                        // still registered: a concurrent cancellation (`retain_memtries`)
+                        // resets the status under the same lock and must not be overwritten.
+                        if let Some(inner) = inner.upgrade() {
+                            let pending = inner.memtries_loading.lock();
+                            if pending.contains_key(&shard_uid) {
+                                set_background_load_status(
+                                    &shard_uid,
+                                    MemtrieBackgroundLoadStatus::AwaitingFinalization,
+                                );
+                            }
+                        }
                         return;
                     }
                     Err(e) => {
+                        MEMTRIE_BACKGROUND_LOAD_RETRIES
+                            .with_label_values(&[&shard_uid.to_string()])
+                            .inc();
                         tracing::error!(target: "memtrie", ?shard_uid, ?e, "failed to load memtrie")
                     }
                 }
             }
             panic!("max retries for loading memtrie exceeded")
         });
-        pending.insert(shard_uid, (rx, hold));
         tracing::info!(
             target: "memtrie", %shard_uid,
             "spawned background memtrie loading for shard"
@@ -647,11 +714,23 @@ impl ShardTries {
     fn handle_memtrie_loading_result(
         &self,
         shard_uid: ShardUId,
-        (mut memtries, base_height): MemtrieLoadingResult,
+        (mut memtries, base_height, deltas_during_load): MemtrieLoadingResult,
     ) {
+        set_background_load_status(&shard_uid, MemtrieBackgroundLoadStatus::CatchingUp);
+        let start = Instant::now();
         apply_deltas_to_memtries(&self.0.store.store(), shard_uid, &mut memtries, base_height)
             .expect("failed to apply deltas to memtries during catch-up");
+        // Report the deltas that accumulated and were applied during the background
+        // load itself (the meaningful bulk), not the tiny finalization tail applied
+        // just above (which is essentially always ~2 and uninformative).
+        MEMTRIE_BACKGROUND_LOAD_DELTAS
+            .with_label_values(&[&shard_uid.to_string()])
+            .set(deltas_during_load as i64);
+        MEMTRIE_BACKGROUND_LOAD_DURATION
+            .with_label_values(&[shard_uid.to_string().as_str(), "catchup"])
+            .observe(start.elapsed().as_secs_f64());
         self.0.memtries.write().entry(shard_uid).or_insert_with(|| Arc::new(RwLock::new(memtries)));
+        set_background_load_status(&shard_uid, MemtrieBackgroundLoadStatus::Done);
         tracing::info!(target: "memtrie", %shard_uid, "finalized background memtrie loading");
     }
 
@@ -717,29 +796,6 @@ impl ShardTries {
         split_shard_map_guard.insert(parent_shard_uid, children_shard_uids);
 
         tracing::info!(target: "memtrie", "memtries freezing complete");
-        Ok(())
-    }
-
-    /// Used in state_sync to create a snapshot of the state as of the given block.
-    /// As convention, we use the previous state root of each chunk header as the state root for that shard.
-    ///
-    /// For state sync, we have the assumption that at least 2 chunks have been produced for each shard,
-    /// which means the shard_id belongs to the current epoch.
-    pub fn create_memtrie_snapshot(
-        &self,
-        block: &Block,
-        shard_layout: &ShardLayout,
-    ) -> Result<(), StorageError> {
-        for (shard_index, chunk_header) in block.chunks().iter().enumerate() {
-            let shard_uid = shard_layout.get_shard_uid(shard_index).unwrap();
-            // With the sync_hash constraints, we are assured that the chunk belongs to the current epoch.
-            assert_eq!(shard_uid.shard_id(), chunk_header.shard_id());
-            let Some(memtries) = self.get_memtries(shard_uid) else {
-                continue;
-            };
-            let mut guard = memtries.write();
-            guard.snapshot(&chunk_header.prev_state_root())?;
-        }
         Ok(())
     }
 }
@@ -824,17 +880,11 @@ impl WrappedTrieChanges {
                 continue;
             }
 
-            let storage_key = match change_with_trie_key.trie_key.get_account_id() {
-                // If a TrieKey itself doesn't identify the Shard, then we need to add shard id to the row key.
-                None => KeyForStateChanges::delayed_receipt_key_from_trie_key(
-                    block_hash,
-                    &change_with_trie_key.trie_key,
-                    &self.shard_uid,
-                ),
-                // TrieKey has enough information to identify the shard it comes from.
-                _ => KeyForStateChanges::from_trie_key(block_hash, &change_with_trie_key.trie_key),
-            };
-
+            let storage_key = KeyForStateChanges::for_state_change(
+                block_hash,
+                &change_with_trie_key.trie_key,
+                &self.shard_uid,
+            );
             store_update.set_state_changes(storage_key, &change_with_trie_key);
         }
     }
@@ -888,6 +938,19 @@ impl KeyForStateChanges {
         let mut key = Self::new(block_hash, trie_key.len());
         trie_key.append_into(&mut key.0);
         key
+    }
+
+    /// The row key of one state change. A trie key naming no account does not say which
+    /// shard it belongs to, so its row key carries the shard uid.
+    pub fn for_state_change(
+        block_hash: &CryptoHash,
+        trie_key: &TrieKey,
+        shard_uid: &ShardUId,
+    ) -> Self {
+        match trie_key.get_account_id() {
+            Some(_) => Self::from_trie_key(block_hash, trie_key),
+            None => Self::delayed_receipt_key_from_trie_key(block_hash, trie_key, shard_uid),
+        }
     }
 
     /// Without changing the existing TrieKey format, encodes ShardUId into the row key.

@@ -18,10 +18,9 @@ use near_primitives::sharding::ShardChunk;
 use near_primitives::types::chunk_extra::{ChunkExtra, ChunkExtraV2};
 use near_primitives::types::{Balance, EpochId, Gas, ShardId, StateRoot};
 use near_primitives::version::{PROD_GENESIS_PROTOCOL_VERSION, ProtocolFeature};
+use near_runtime::bootstrap_congestion_info;
 use near_store::adapter::StoreUpdateAdapter;
-use near_store::{Store, get_genesis_state_roots};
-use near_vm_runner::logic::ProtocolVersion;
-use node_runtime::bootstrap_congestion_info;
+use near_store::{ShardTries, ShardUId, Store, get_genesis_state_roots};
 use std::sync::Arc;
 
 impl Chain {
@@ -134,22 +133,10 @@ impl Chain {
         );
         store_update.merge(
             epoch_manager
-                .add_validator_proposals(block_info, *genesis.header().random_value())?
+                .record_block_info(block_info, *genesis.header().random_value())?
+                .store_update
                 .into(),
         );
-        // Save chunk producers for height 1 (next height after genesis).
-        store_update.save_chunk_producers_for_header(
-            epoch_manager,
-            genesis.header(),
-            genesis_protocol_version,
-        )?;
-        // Save chunk producers for the genesis chunks themselves (height 0).
-        // Genesis chunks have prev_block_hash = CryptoHash::default().
-        store_update.save_genesis_chunk_producers(
-            epoch_manager,
-            genesis_protocol_version,
-            genesis.header().height(),
-        )?;
         store_update.save_block_header(genesis.header().clone())?;
         store_update.save_block(genesis.clone().into());
         Self::save_genesis_chunk_extras(&genesis, &state_roots, epoch_manager, &mut store_update)?;
@@ -157,7 +144,7 @@ impl Chain {
         let block_head = Tip::from_header(genesis.header());
         let header_head = block_head.clone();
         store_update.save_head(&block_head)?;
-        store_update.save_final_head(&header_head)?;
+        store_update.save_final_head(&header_head);
         if ProtocolFeature::Spice.enabled(genesis_protocol_version) {
             let mut spice_update = store_update.store().store_update();
             let mut adapter = spice_update.chain_store_update();
@@ -290,10 +277,16 @@ impl Chain {
     }
 }
 
-/// This method calculates the congestion info for the genesis chunks. It uses
-/// the congestion info bootstrapping logic. This method is just a wrapper
-/// around the [`get_genesis_congestion_infos_impl`]. It logs an error if one
-/// happens.
+/// This method returns the congestion info for the genesis chunks, one per
+/// shard, in the order of the `state_roots`.
+///
+/// It reads them from the database if they are there. Otherwise it calculates
+/// them from the genesis state, using the congestion info bootstrapping logic,
+/// and saves them to the database. It returns an error when they are not in the
+/// database and the genesis state is not available.
+///
+/// This method is just a wrapper around the
+/// [`get_genesis_congestion_infos_impl`]. It logs an error if one happens.
 pub fn get_genesis_congestion_infos(
     epoch_manager: &dyn EpochManagerAdapter,
     runtime: &dyn RuntimeAdapter,
@@ -312,7 +305,6 @@ fn get_genesis_congestion_infos_impl(
 ) -> Result<Vec<CongestionInfo>, Error> {
     let genesis_prev_hash = CryptoHash::default();
     let genesis_epoch_id = epoch_manager.get_epoch_id_from_prev_block(&genesis_prev_hash)?;
-    let genesis_protocol_version = epoch_manager.get_epoch_protocol_version(&genesis_epoch_id)?;
     let genesis_shard_layout = epoch_manager.get_shard_layout(&genesis_epoch_id)?;
 
     // Check we had already computed the congestion infos from the genesis state roots.
@@ -324,23 +316,9 @@ fn get_genesis_congestion_infos_impl(
     let mut new_infos = vec![];
     for (shard_index, &state_root) in state_roots.iter().enumerate() {
         let shard_id = genesis_shard_layout.get_shard_id(shard_index)?;
-        let congestion_info = match get_genesis_congestion_info(
-            runtime,
-            genesis_protocol_version,
-            &genesis_prev_hash,
-            shard_id,
-            state_root,
-        ) {
-            Ok(info) => info,
-            Err(_) => {
-                tracing::info!(
-                    target: "chain",
-                    %shard_id,
-                    "genesis state unavailable, using default congestion info"
-                );
-                CongestionInfo::default()
-            }
-        };
+        let congestion_info =
+            get_genesis_congestion_info(runtime, &genesis_prev_hash, shard_id, state_root)
+                .map_err(|err| missing_genesis_congestion_info_error(shard_id, err))?;
         new_infos.push(congestion_info);
     }
 
@@ -355,9 +333,39 @@ fn get_genesis_congestion_infos_impl(
     Ok(new_infos)
 }
 
+fn missing_genesis_congestion_info_error(shard_id: ShardId, err: Error) -> Error {
+    Error::Other(format!(
+        "cannot build the genesis block: the congestion info of the genesis chunk of shard \
+         {shard_id} is not in the database and cannot be computed because the genesis state is \
+         unavailable ({err}). This happens when the genesis file has only the state roots, \
+         without `congestion_infos`, and the database was deleted. Restore the database that \
+         came with the genesis file, or use a genesis file that has `congestion_infos`."
+    ))
+}
+
+/// Computes the congestion infos of the genesis chunks from the genesis state.
+/// It does not read or write the ones saved in the database.
+///
+/// The `state_roots` must be in the order of the shards in the `shard_layout`.
+/// The result is in the same order.
+pub fn compute_genesis_congestion_infos(
+    tries: &ShardTries,
+    shard_layout: &ShardLayout,
+    state_roots: &[StateRoot],
+) -> Result<Vec<CongestionInfo>, Error> {
+    let mut congestion_infos = vec![];
+    for (shard_index, &state_root) in state_roots.iter().enumerate() {
+        let shard_id = shard_layout.get_shard_id(shard_index)?;
+        let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, shard_layout);
+        let trie = tries.get_view_trie_for_shard(shard_uid, state_root);
+        let congestion_info = bootstrap_congestion_info(&trie, shard_id)?;
+        congestion_infos.push(congestion_info);
+    }
+    Ok(congestion_infos)
+}
+
 fn get_genesis_congestion_info(
     runtime: &dyn RuntimeAdapter,
-    protocol_version: ProtocolVersion,
     prev_hash: &CryptoHash,
     shard_id: ShardId,
     state_root: StateRoot,
@@ -365,8 +373,7 @@ fn get_genesis_congestion_info(
     // Get the view trie because it's possible that the chain is ahead of
     // genesis and doesn't have this block in flat state and memtrie.
     let trie = runtime.get_view_trie_for_shard(shard_id, prev_hash, state_root)?;
-    let runtime_config = runtime.get_runtime_config(protocol_version);
-    let congestion_info = bootstrap_congestion_info(&trie, runtime_config, shard_id)?;
+    let congestion_info = bootstrap_congestion_info(&trie, shard_id)?;
     tracing::debug!(target: "chain", %shard_id, ?state_root, ?congestion_info, "computed genesis congestion info");
     Ok(congestion_info)
 }

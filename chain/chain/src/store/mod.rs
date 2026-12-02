@@ -9,10 +9,8 @@ use near_primitives::block::Tip;
 use near_primitives::chunk_apply_stats::{ChunkApplyStats, ChunkApplyStatsV1};
 use near_primitives::errors::{EpochError, InvalidTxError};
 use near_primitives::hash::CryptoHash;
-use near_primitives::merkle::{MerklePath, PartialMerkleTree};
-use near_primitives::receipt::{
-    ProcessedReceipt, ProcessedReceiptMetadata, Receipt, ReceiptSource, ReceiptToTxInfo,
-};
+use near_primitives::merkle::PartialMerkleTree;
+use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt};
 use near_primitives::shard_layout::{ShardLayout, ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{
     ArcedShardChunk, ChunkHash, EncodedShardChunk, PartialEncodedChunk, ReceiptProof, ShardChunk,
@@ -25,38 +23,40 @@ use near_primitives::stateless_validation::stored_chunk_state_transition_data::{
 };
 use near_primitives::transaction::{
     ExecutionOutcomeWithId, ExecutionOutcomeWithIdAndProof, ExecutionOutcomeWithProof,
-    SignedTransaction,
+    SignedTransaction, TransactionEnvelope,
 };
 use near_primitives::trie_key::{TrieKey, trie_key_parsers};
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
     BlockHeight, BlockHeightDelta, EpochId, NumBlocks, ShardId, StateChanges, StateChangesExt,
     StateChangesKinds, StateChangesKindsExt, StateChangesRequest,
 };
 use near_primitives::utils::{
-    get_block_shard_id, get_outcome_id_block_hash, get_outcome_id_block_hash_rev, index_to_bytes,
+    get_block_shard_id, get_outcome_id_block_hash_rev, get_spice_invalid_chunk_key, index_to_bytes,
     to_timestamp,
 };
-use near_primitives::version::ProtocolFeature;
 use near_primitives::views::LightClientBlockView;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::db::{GC_STOP_HEIGHT_KEY, STATE_SYNC_DUMP_KEY, StoreStatistics};
+use near_store::light_client_block::StoredLightClientBlock;
 use near_store::{
     CHUNK_TAIL_KEY, DBCol, FINAL_HEAD_KEY, FORK_TAIL_KEY, HEAD_KEY, HEADER_HEAD_KEY,
     KeyForStateChanges, LARGEST_TARGET_HEIGHT_KEY, LATEST_KNOWN_KEY, PartialStorage, Store,
     StoreUpdate, TAIL_KEY, WrappedTrieChanges,
 };
-use near_vm_runner::logic::ProtocolVersion;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
-use utils::{check_transaction_validity_period, early_prepare_txs_check_validity_period};
+use utils::{
+    check_transaction_validity_period, compute_transaction_validity,
+    early_prepare_txs_check_validity_period,
+};
 
 pub mod latest_witnesses;
+mod transaction_results;
 pub mod utils;
 
 /// Filter receipts mode for incoming receipts collection.
@@ -124,29 +124,21 @@ pub trait ChainStoreAccess {
     fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error>;
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error>;
-    /// Returns hash of the first available block after genesis.
+    /// Returns hash of the earliest block whose state the node can still serve.
     fn get_earliest_block_hash(&self) -> Result<Option<CryptoHash>, Error> {
-        // To find the earliest available block we use the `tail` marker primarily
-        // used by garbage collection system.
-        // NOTE: `tail` is the block height at which we can say that there is
-        // at most 1 block available in the range from the genesis height to
-        // the tail. Thus, the strategy is to find the first block AFTER the tail
-        // height, and use the `prev_hash` to get the reference to the earliest
-        // block.
-        // The earliest block can be the genesis block.
+        // The earliest servable block is the first one at or above both
+        // markers:
+        // - `gc_stop_height`: during normal operation everything below it is
+        //   (or soon will be) garbage collected
+        // - `tail`: after state sync `gc_stop_height` can fall below `tail`,
+        //   pointing at blocks the node never downloaded; `tail` is the oldest
+        //   block actually present.
+        // In steady state `tail == gc_stop_height - 1`, so the max is `gc_stop_height`.
         let head_header_height = self.head_header()?.height();
-        let tail = self.tail();
-
-        // There is a corner case when there are no blocks after the tail, and
-        // the tail is in fact the earliest block available on the chain.
-        if let Ok(block_hash) = self.get_block_hash_by_height(tail) {
-            return Ok(Some(block_hash));
-        }
-        for height in tail + 1..=head_header_height {
+        let earliest_kept_height = self.gc_stop_height().max(self.tail());
+        for height in earliest_kept_height..=head_header_height {
             if let Ok(block_hash) = self.get_block_hash_by_height(height) {
-                let earliest_block_hash = *self.get_block_header(&block_hash)?.prev_hash();
-                debug_assert!(self.block_exists(&earliest_block_hash));
-                return Ok(Some(earliest_block_hash));
+                return Ok(Some(block_hash));
             }
         }
         Ok(None)
@@ -185,9 +177,13 @@ pub trait ChainStoreAccess {
     fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Vec<CryptoHash>;
 
     /// Returns encoded chunk if it's invalid otherwise None.
-    fn is_invalid_chunk(&self, chunk_hash: &ChunkHash) -> Option<Arc<EncodedShardChunk>>;
+    fn is_invalid_chunk(
+        &self,
+        height_created: BlockHeight,
+        chunk_hash: &ChunkHash,
+    ) -> Option<Arc<EncodedShardChunk>>;
 
-    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<SignedTransaction>>;
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>>;
 
     /// Fetch a receipt by id, if it is stored in the store.
     ///
@@ -377,7 +373,7 @@ impl ChainStore {
     /// Get outgoing receipts that will be *sent* from shard `shard_id` from block whose prev block
     /// is `prev_block_hash`
     /// Note that the meaning of outgoing receipts here are slightly different from
-    /// `save_outgoing_receipts` or `get_outgoing_receipts`.
+    /// `get_outgoing_receipts`.
     /// There, outgoing receipts for a shard refers to receipts that are generated
     /// from the shard from block `prev_block_hash`.
     /// Here, outgoing receipts for a shard refers to receipts that will be sent from this shard
@@ -480,7 +476,7 @@ impl ChainStore {
         }
     }
 
-    /// For a given transaction, it expires if the block that the chunk points to is more than `validity_period`
+    /// For a given transaction, it expires if the block that the chunk points to is more than `transaction_validity_period`
     /// ahead of the block that has `base_block_hash`.
     pub fn check_transaction_validity_period(
         &self,
@@ -490,7 +486,7 @@ impl ChainStore {
         check_transaction_validity_period(
             &self.store,
             prev_block_header,
-            base_block_hash,
+            Some(base_block_hash),
             self.transaction_validity_period,
         )
     }
@@ -512,22 +508,19 @@ impl ChainStore {
         )
     }
 
+    /// Computes, for each of `transactions`, whether it is still within its validity period
+    /// relative to `prev_block_header`. Transactions without `block_hash` (ECC) count as valid.
     pub fn compute_transaction_validity(
         &self,
         prev_block_header: &BlockHeader,
-        chunk: &ShardChunk,
+        transactions: &[TransactionEnvelope],
     ) -> Vec<bool> {
-        chunk
-            .to_transactions()
-            .into_iter()
-            .map(|signed_tx| {
-                self.check_transaction_validity_period(
-                    prev_block_header,
-                    signed_tx.transaction.block_hash(),
-                )
-                .is_ok()
-            })
-            .collect()
+        compute_transaction_validity(
+            &self.store,
+            self.transaction_validity_period,
+            prev_block_header,
+            transactions,
+        )
     }
 
     /// Builds a closure that checks whether a gapped strict-nonce transaction's
@@ -765,18 +758,6 @@ impl ChainStore {
         key
     }
 
-    /// Retrieves STATE_SYNC_DUMP for the given shard.
-    /// TODO(store): What is this doing here? Cleanup
-    pub fn get_state_sync_dump_progress(
-        &self,
-        shard_id: ShardId,
-    ) -> Result<StateSyncDumpProgress, Error> {
-        self.store
-            .store()
-            .get_ser(DBCol::BlockMisc, &ChainStore::state_sync_dump_progress_key(shard_id))
-            .ok_or_else(|| Error::DBNotFoundErr(format!("STATE_SYNC_DUMP:{}", shard_id)))
-    }
-
     /// For each value stored, this returns an (EpochId, bool), where the bool tells whether it's finished
     /// because those are the only fields we really care about.
     pub fn iter_state_sync_dump_progress<'a>(
@@ -994,11 +975,15 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_blocks_to_catchup(self, hash)
     }
 
-    fn is_invalid_chunk(&self, chunk_hash: &ChunkHash) -> Option<Arc<EncodedShardChunk>> {
-        self.chunk_store().is_invalid_chunk(chunk_hash)
+    fn is_invalid_chunk(
+        &self,
+        height_created: BlockHeight,
+        chunk_hash: &ChunkHash,
+    ) -> Option<Arc<EncodedShardChunk>> {
+        self.chunk_store().is_invalid_chunk(height_created, chunk_hash)
     }
 
-    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<SignedTransaction>> {
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>> {
         ChainStoreAdapter::get_transaction(self, tx_hash)
     }
 
@@ -1042,20 +1027,14 @@ pub(crate) struct ChainStoreCacheUpdate {
     next_block_hashes: HashMap<CryptoHash, CryptoHash>,
     epoch_light_client_blocks: HashMap<CryptoHash, Arc<LightClientBlockView>>,
     outgoing_receipts: HashMap<(CryptoHash, ShardId), Arc<Vec<Receipt>>>,
-    processed_receipt_ids: HashMap<(CryptoHash, ShardId), Arc<Vec<ProcessedReceiptMetadata>>>,
-    processed_receipts_to_save: Vec<Receipt>,
     incoming_receipts: HashMap<(CryptoHash, ShardId), Arc<Vec<ReceiptProof>>>,
-    outcomes: HashMap<(CryptoHash, CryptoHash), ExecutionOutcomeWithProof>,
-    outcome_ids: HashMap<(CryptoHash, ShardId), Vec<CryptoHash>>,
     invalid_chunks: HashMap<ChunkHash, Arc<EncodedShardChunk>>,
-    transactions: HashMap<CryptoHash, Arc<SignedTransaction>>,
+    transactions: HashMap<CryptoHash, Arc<TransactionEnvelope>>,
     receipts: HashMap<CryptoHash, Arc<Receipt>>,
     block_refcounts: HashMap<CryptoHash, u64>,
     block_merkle_tree: HashMap<CryptoHash, Arc<PartialMerkleTree>>,
     block_ordinal_to_hash: HashMap<NumBlocks, CryptoHash>,
     processed_block_heights: HashSet<BlockHeight>,
-    receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,
-    chunk_producers: HashMap<(CryptoHash, ShardId), ValidatorStake>,
 }
 
 /// Provides layer to update chain without touching the underlying database.
@@ -1240,7 +1219,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         self.get_block_header(header.prev_hash())
     }
 
-    /// Get state root hash after applying header with given hash.
+    /// Get chunk extra info for given block hash + shard uid.
     fn get_chunk_extra(
         &self,
         block_hash: &CryptoHash,
@@ -1341,13 +1320,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         block_hash: &CryptoHash,
         shard_id: ShardId,
     ) -> Result<Arc<Vec<ProcessedReceiptMetadata>>, Error> {
-        if let Some(metadata) =
-            self.chain_store_cache_update.processed_receipt_ids.get(&(*block_hash, shard_id))
-        {
-            Ok(Arc::clone(metadata))
-        } else {
-            self.chain_store.get_processed_receipt_ids(block_hash, shard_id)
-        }
+        self.chain_store.get_processed_receipt_ids(block_hash, shard_id)
     }
 
     /// Get receipts produced for block with given hash.
@@ -1382,15 +1355,18 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         self.chain_store.get_blocks_to_catchup(prev_hash)
     }
 
-    fn is_invalid_chunk(&self, chunk_hash: &ChunkHash) -> Option<Arc<EncodedShardChunk>> {
-        if let Some(chunk) = self.chain_store_cache_update.invalid_chunks.get(chunk_hash) {
-            Some(Arc::clone(chunk))
-        } else {
-            self.chain_store.is_invalid_chunk(chunk_hash)
+    fn is_invalid_chunk(
+        &self,
+        height_created: BlockHeight,
+        chunk_hash: &ChunkHash,
+    ) -> Option<Arc<EncodedShardChunk>> {
+        match self.chain_store_cache_update.invalid_chunks.get(chunk_hash) {
+            Some(chunk) => Some(Arc::clone(chunk)),
+            None => self.chain_store.is_invalid_chunk(height_created, chunk_hash),
         }
     }
 
-    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<SignedTransaction>> {
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>> {
         if let Some(tx) = self.chain_store_cache_update.transactions.get(tx_hash) {
             Some(Arc::clone(tx))
         } else {
@@ -1447,20 +1423,18 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
 impl<'a> ChainStoreUpdate<'a> {
     /// Update both header and block body head.
     pub fn save_head(&mut self, t: &Tip) -> Result<(), Error> {
-        self.save_body_head(t)?;
+        self.save_body_head(t);
         self.save_header_head(t)
     }
 
     /// Update block body head and latest known height.
-    pub fn save_body_head(&mut self, t: &Tip) -> Result<(), Error> {
+    pub fn save_body_head(&mut self, t: &Tip) {
         self.try_save_latest_known(t.height);
         self.head = Some(t.clone().into());
-        Ok(())
     }
 
-    pub fn save_final_head(&mut self, t: &Tip) -> Result<(), Error> {
+    pub fn save_final_head(&mut self, t: &Tip) {
         self.final_head = Some(t.clone().into());
-        Ok(())
     }
 
     /// Updates fields in the ChainStore that store information about the
@@ -1546,7 +1520,6 @@ impl<'a> ChainStoreUpdate<'a> {
         }
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_save_latest_known(&mut self, height: BlockHeight) -> Result<(), Error> {
         let header = self.get_block_header_by_height(height)?;
         let tip = Tip::from_header(&header);
@@ -1647,30 +1620,6 @@ impl<'a> ChainStoreUpdate<'a> {
             .insert((*hash, shard_id), Arc::new(outgoing_receipts));
     }
 
-    pub fn save_processed_receipt_ids(
-        &mut self,
-        hash: &CryptoHash,
-        shard_id: ShardId,
-        processed_receipts: Vec<ProcessedReceipt>,
-        receipt_to_tx_ids: Vec<CryptoHash>,
-    ) {
-        let mut metadata: Vec<ProcessedReceiptMetadata> = processed_receipts
-            .iter()
-            .map(|pr| ProcessedReceiptMetadata::new(*pr.receipt.receipt_id(), pr.source.clone()))
-            .collect();
-        if self.chain_store.save_receipt_to_tx {
-            for id in receipt_to_tx_ids {
-                metadata.push(ProcessedReceiptMetadata::new(id, ReceiptSource::ReceiptToTxGc));
-            }
-        }
-        self.chain_store_cache_update
-            .processed_receipts_to_save
-            .extend(processed_receipts.into_iter().map(|pr| pr.receipt));
-        self.chain_store_cache_update
-            .processed_receipt_ids
-            .insert((*hash, shard_id), Arc::new(metadata));
-    }
-
     pub fn save_incoming_receipt(
         &mut self,
         hash: &CryptoHash,
@@ -1678,36 +1627,6 @@ impl<'a> ChainStoreUpdate<'a> {
         receipt_proof: Arc<Vec<ReceiptProof>>,
     ) {
         self.chain_store_cache_update.incoming_receipts.insert((*hash, shard_id), receipt_proof);
-    }
-
-    pub fn save_outcomes_with_proofs(
-        &mut self,
-        block_hash: &CryptoHash,
-        shard_id: ShardId,
-        outcomes: Vec<ExecutionOutcomeWithId>,
-        proofs: Vec<MerklePath>,
-    ) {
-        // The OutcomeIds index is needed for GC of TransactionResultForBlock entries.
-        // ReceiptToTx GC is handled separately via ProcessedReceiptIds.
-        if !self.chain_store.save_tx_outcomes {
-            return;
-        }
-        let mut outcome_ids = Vec::with_capacity(outcomes.len());
-        for (outcome_with_id, proof) in outcomes.into_iter().zip(proofs.into_iter()) {
-            outcome_ids.push(outcome_with_id.id);
-            self.chain_store_cache_update.outcomes.insert(
-                (outcome_with_id.id, *block_hash),
-                ExecutionOutcomeWithProof { outcome: outcome_with_id.outcome, proof },
-            );
-        }
-        self.chain_store_cache_update.outcome_ids.insert((*block_hash, shard_id), outcome_ids);
-    }
-
-    pub fn save_receipt_to_tx(&mut self, receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>) {
-        if !self.chain_store.save_receipt_to_tx {
-            return;
-        }
-        self.chain_store_cache_update.receipt_to_tx.extend(receipt_to_tx);
     }
 
     pub fn save_trie_changes(&mut self, block_hash: CryptoHash, trie_changes: WrappedTrieChanges) {
@@ -1798,12 +1717,6 @@ impl<'a> ChainStoreUpdate<'a> {
         }
     }
 
-    pub fn reset_tail(&mut self) {
-        self.tail = None;
-        self.chunk_tail = None;
-        self.fork_tail = None;
-    }
-
     pub fn update_tail(&mut self, height: BlockHeight) {
         self.tail = Some(height);
         let genesis_height = self.get_genesis_height();
@@ -1829,74 +1742,6 @@ impl<'a> ChainStoreUpdate<'a> {
 
     pub fn update_gc_stop_height(&mut self, height: BlockHeight) {
         self.gc_stop_height = Some(height);
-    }
-
-    /// Pre-computes and persists chunk producer assignments for the block following `header`.
-    ///
-    /// For each shard in the epoch after `header`, samples the chunk producer at
-    /// height `header.height() + 1` and writes it to `DBCol::ChunkProducers` keyed by
-    /// `(header.hash(), shard_id)`. This makes historical chunk producer lookups
-    /// available from the DB without recomputation.
-    ///
-    /// Gated behind `EarlyKickout` protocol feature. No-op when disabled.
-    pub fn save_chunk_producers_for_header(
-        &mut self,
-        epoch_manager: &dyn EpochManagerAdapter,
-        header: &BlockHeader,
-        protocol_version: ProtocolVersion,
-    ) -> Result<(), Error> {
-        if !ProtocolFeature::EarlyKickout.enabled(protocol_version) {
-            return Ok(());
-        }
-        let prev_block_hash = header.hash();
-        let epoch_id = epoch_manager.get_epoch_id_from_prev_block(prev_block_hash)?;
-        let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
-        let epoch_info = epoch_manager.get_epoch_info(&epoch_id)?;
-        let height = header.height() + 1;
-
-        for shard_id in shard_layout.shard_ids() {
-            if let Some(validator_id) =
-                epoch_info.sample_chunk_producer(&shard_layout, shard_id, height)
-            {
-                let validator_stake = epoch_info.get_validator(validator_id);
-                self.chain_store_cache_update
-                    .chunk_producers
-                    .insert((*prev_block_hash, shard_id), validator_stake);
-            }
-        }
-        Ok(())
-    }
-
-    /// Save chunk producers for genesis chunks which have
-    /// prev_block_hash = CryptoHash::default(). This is called once during
-    /// genesis init so that get_chunk_producer_info_db works for genesis chunks.
-    ///
-    /// Gated behind `EarlyKickout` protocol feature. No-op when disabled.
-    pub fn save_genesis_chunk_producers(
-        &mut self,
-        epoch_manager: &dyn EpochManagerAdapter,
-        protocol_version: ProtocolVersion,
-        genesis_height: BlockHeight,
-    ) -> Result<(), Error> {
-        if !ProtocolFeature::EarlyKickout.enabled(protocol_version) {
-            return Ok(());
-        }
-        let default_hash = CryptoHash::default();
-        let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&default_hash)?;
-        let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
-        let epoch_info = epoch_manager.get_epoch_info(&epoch_id)?;
-
-        for shard_id in shard_layout.shard_ids() {
-            if let Some(validator_id) =
-                epoch_info.sample_chunk_producer(&shard_layout, shard_id, genesis_height)
-            {
-                let validator_stake = epoch_info.get_validator(validator_id);
-                self.chain_store_cache_update
-                    .chunk_producers
-                    .insert((default_hash, shard_id), validator_stake);
-            }
-        }
-        Ok(())
     }
 
     /// Merge another StoreUpdate into this one
@@ -1949,7 +1794,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     &map,
                 );
                 store_update.insert_ser(DBCol::Block, block.hash().as_ref(), block);
-                if cfg!(feature = "protocol_feature_spice") {
+                if cfg!(feature = "protocol_feature_spice") && block.header().is_spice() {
                     let prev_hash = block.header().prev_hash();
                     let mut prev_next_hashes =
                         self.chain_store.get_all_next_block_hashes(prev_hash);
@@ -2065,7 +1910,7 @@ impl<'a> ChainStoreUpdate<'a> {
             store_update.set_ser(
                 DBCol::EpochLightClientBlocks,
                 epoch_hash.as_ref(),
-                light_client_block,
+                &StoredLightClientBlock::from(LightClientBlockView::clone(light_client_block)),
             );
         }
         {
@@ -2089,58 +1934,6 @@ impl<'a> ChainStoreUpdate<'a> {
                     receipt,
                 );
             }
-
-            for ((block_hash, shard_id), metadata) in
-                &self.chain_store_cache_update.processed_receipt_ids
-            {
-                store_update.set_ser(
-                    DBCol::ProcessedReceiptIds,
-                    &get_block_shard_id(block_hash, *shard_id),
-                    metadata,
-                );
-            }
-            for receipt in &self.chain_store_cache_update.processed_receipts_to_save {
-                save_receipt(&mut store_update, receipt);
-            }
-        }
-
-        {
-            let _span = tracing::trace_span!(target: "store", "write_outcomes").entered();
-
-            for ((outcome_id, block_hash), outcome_with_proof) in
-                &self.chain_store_cache_update.outcomes
-            {
-                store_update.insert_ser(
-                    DBCol::TransactionResultForBlock,
-                    &get_outcome_id_block_hash(outcome_id, block_hash),
-                    &outcome_with_proof,
-                );
-            }
-            for ((block_hash, shard_id), ids) in &self.chain_store_cache_update.outcome_ids {
-                store_update.set_ser(
-                    DBCol::OutcomeIds,
-                    &get_block_shard_id(block_hash, *shard_id),
-                    &ids,
-                );
-            }
-        }
-
-        {
-            let _span = tracing::trace_span!(target: "store", "write_receipt_to_tx").entered();
-            for (receipt_id, info) in &self.chain_store_cache_update.receipt_to_tx {
-                store_update.insert_ser(DBCol::ReceiptToTx, receipt_id.as_ref(), info);
-            }
-        }
-
-        #[cfg(feature = "nightly")]
-        for ((block_hash, shard_id), validator_stake) in
-            &self.chain_store_cache_update.chunk_producers
-        {
-            store_update.insert_ser(
-                DBCol::ChunkProducers,
-                &get_block_shard_id(block_hash, *shard_id),
-                validator_stake,
-            );
         }
 
         for (block_hash, refcount) in &self.chain_store_cache_update.block_refcounts {
@@ -2253,7 +2046,11 @@ impl<'a> ChainStoreUpdate<'a> {
             store_update.delete(DBCol::StateDlInfos, hash.as_ref());
         }
         for (chunk_hash, chunk) in &self.chain_store_cache_update.invalid_chunks {
-            store_update.insert_ser(DBCol::InvalidChunks, chunk_hash.as_ref(), chunk);
+            store_update.insert_ser(
+                DBCol::spice_invalid_chunks(),
+                &get_spice_invalid_chunk_key(chunk.height_created(), chunk_hash),
+                chunk,
+            );
         }
         for block_height in &self.chain_store_cache_update.processed_block_heights {
             store_update.set_ser(DBCol::ProcessedBlockHeights, &index_to_bytes(*block_height), &());

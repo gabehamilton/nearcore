@@ -3,10 +3,10 @@ use crate::{
     GenesisConfig, INITIAL_GAS_LIMIT, LogSummaryStyle, MAX_INFLATION_RATE, MIN_GAS_PRICE,
     MutableConfigValue, NUM_BLOCKS_PER_YEAR, PROTOCOL_REWARD_RATE, PROTOCOL_TREASURY_ACCOUNT,
     ReshardingConfig, StateSyncConfig, TRANSACTION_VALIDITY_PERIOD, TrackedShardsConfig,
-    default_chunks_cache_height_horizon, default_enable_early_prepare_transactions,
-    default_orphan_state_witness_max_size, default_orphan_state_witness_pool_size,
-    default_produce_chunk_add_transactions_time_limit,
-    default_transaction_pool_strict_nonce_ttl_blocks,
+    default_chunks_cache_height_horizon, default_ecc_pool_size_share, default_ecc_time_share,
+    default_enable_early_prepare_transactions, default_orphan_state_witness_max_size,
+    default_orphan_state_witness_pool_size, default_produce_chunk_add_transactions_time_limit,
+    default_transaction_pool_strict_nonce_ttl_blocks, default_view_access_keys_limit,
 };
 use chrono::{DateTime, Utc};
 use near_crypto::{InMemorySigner, PublicKey};
@@ -68,7 +68,7 @@ impl Genesis {
         for (i, account) in accounts.into_iter().enumerate() {
             let signer = InMemorySigner::test_signer(&account);
             account_infos.push(AccountInfo {
-                account_id: account.clone(),
+                account_id: account,
                 public_key: signer.public_key(),
                 amount: if i < num_validator_seats as usize {
                     TESTING_INIT_STAKE
@@ -286,17 +286,15 @@ impl ClientConfig {
             header_sync_initial_timeout: Duration::seconds(10),
             header_sync_progress_timeout: Duration::seconds(2),
             header_sync_stall_ban_timeout: Duration::seconds(30),
-            state_sync_external_timeout: Duration::seconds(TEST_STATE_SYNC_TIMEOUT),
+            block_request_timeout: Duration::seconds(TEST_STATE_SYNC_TIMEOUT),
             state_sync_p2p_timeout: Duration::seconds(TEST_STATE_SYNC_TIMEOUT),
             state_sync_retry_backoff: Duration::seconds(TEST_STATE_SYNC_TIMEOUT),
-            state_sync_external_backoff: Duration::seconds(TEST_STATE_SYNC_TIMEOUT),
             header_sync_expected_height_per_second: 1,
             min_num_peers: 1,
             log_summary_period: Duration::seconds(10),
             produce_empty_blocks: true,
             epoch_length: 10,
             num_block_producer_seats,
-            ttl_account_id_router: Duration::seconds(60 * 60),
             catchup_step_period: Duration::milliseconds(100),
             chunk_request_retry_period: min(
                 Duration::milliseconds(100),
@@ -326,6 +324,7 @@ impl ClientConfig {
             state_requests_per_throttle_period: 30,
             state_request_server_threads: 1,
             trie_viewer_state_size_limit: None,
+            view_access_keys_limit: default_view_access_keys_limit(),
             max_gas_burnt_view: None,
             enable_statistics_export: true,
             client_background_migration_threads: 1,
@@ -344,6 +343,8 @@ impl ClientConfig {
                 default_produce_chunk_add_transactions_time_limit(),
                 "produce_chunk_add_transactions_time_limit",
             ),
+            ecc_time_share: MutableConfigValue::new(default_ecc_time_share(), "ecc_time_share"),
+            ecc_pool_size_share: default_ecc_pool_size_share(),
             chunk_distribution_network: None,
             orphan_state_witness_pool_size: default_orphan_state_witness_pool_size(),
             orphan_state_witness_max_size: default_orphan_state_witness_max_size(),

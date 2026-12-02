@@ -7,10 +7,13 @@ use near_primitives::action::{TransferToGasKeyAction, WithdrawFromGasKeyAction};
 use near_primitives::errors::{ActionErrorKind, IntegerOverflowError, RuntimeError};
 use near_primitives::transaction::{AddKeyAction, DeleteKeyAction};
 use near_primitives::trie_key::gas_key_nonce_key_len;
-use near_primitives::types::{AccountId, BlockHeight, Nonce, NonceIndex, StorageUsage};
+use near_primitives::types::{
+    AccountId, BlockHeight, Nonce, NonceIndex, ProtocolVersion, StorageUsage,
+};
+use near_primitives::version::ProtocolFeature;
 use near_store::{
-    StorageError, TrieUpdate, get_access_key, remove_access_key, remove_gas_key_nonce,
-    set_access_key, set_gas_key_nonce,
+    StorageError, TrieUpdate, get_access_key, get_gas_key_nonce, remove_access_key,
+    remove_gas_key_nonce, set_access_key, set_gas_key_nonce,
 };
 use std::mem::size_of;
 
@@ -43,10 +46,19 @@ fn gas_key_storage_cost(
         + access_key_storage_usage(fee_config, public_key, access_key)
 }
 
-pub(crate) fn initial_nonce_value(block_height: BlockHeight) -> Nonce {
-    // Set default nonce for newly created access key to avoid transaction hash collision.
-    // See <https://github.com/near/nearcore/issues/3779>.
-    (block_height - 1) * near_primitives::account::AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER
+/// Nonce of an access key created at `block_height`.
+///
+/// A transaction executed at height `h` must have a nonce below `h * 1e6` (see `verify_nonce`).
+/// With `RaiseInitialAccessKeyNonce`, a key created at `h` starts at `h * 1e6 - 1`, so no
+/// transaction executed at or before `h` is valid for it. Before the feature it starts at
+/// `(h - 1) * 1e6`, so a transaction executed at `h` that deletes and re-adds its own key can
+/// run again with the same hash. See <https://github.com/near/nearcore/issues/3779>.
+pub fn initial_nonce_value(block_height: BlockHeight, protocol_version: ProtocolVersion) -> Nonce {
+    if ProtocolFeature::RaiseInitialAccessKeyNonce.enabled(protocol_version) {
+        block_height * AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER - 1
+    } else {
+        (block_height - 1) * AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER
+    }
 }
 
 pub(crate) fn action_delete_key(
@@ -56,6 +68,7 @@ pub(crate) fn action_delete_key(
     result: &mut ActionResult,
     account_id: &AccountId,
     delete_key: &DeleteKeyAction,
+    current_protocol_version: ProtocolVersion,
 ) -> Result<(), RuntimeError> {
     let access_key = get_access_key(state_update, account_id, &delete_key.public_key)?;
     if let Some(access_key) = access_key {
@@ -69,6 +82,7 @@ pub(crate) fn action_delete_key(
                 &delete_key.public_key,
                 &access_key,
                 gas_key_info,
+                current_protocol_version,
             )?;
         } else {
             delete_regular_key(
@@ -99,6 +113,7 @@ fn delete_gas_key(
     public_key: &PublicKey,
     access_key: &AccessKey,
     gas_key_info: &GasKeyInfo,
+    current_protocol_version: ProtocolVersion,
 ) -> Result<(), RuntimeError> {
     if gas_key_info.balance > GasKeyInfo::MAX_BALANCE_TO_BURN {
         result.result = Err(ActionErrorKind::GasKeyBalanceTooHigh {
@@ -112,7 +127,14 @@ fn delete_gas_key(
     result.tokens_burnt =
         result.tokens_burnt.checked_add(gas_key_info.balance).ok_or(IntegerOverflowError)?;
     let num_nonces = gas_key_info.num_nonces as usize;
+    let read_nonces_before_removal =
+        ProtocolFeature::ReadGasKeyNoncesBeforeRemoval.enabled(current_protocol_version);
     for i in 0..gas_key_info.num_nonces {
+        if read_nonces_before_removal {
+            // The value is unused. The read records the nonce's trie path, so the storage
+            // proof limits count it before the removal.
+            get_gas_key_nonce(state_update, account_id, public_key, i)?;
+        }
         remove_gas_key_nonce(state_update, account_id.clone(), public_key.clone(), i);
     }
     let nonce_key_len = gas_key_nonce_key_len(account_id, &public_key.into());
@@ -123,6 +145,7 @@ fn delete_gas_key(
         AccessKey::NONCE_VALUE_LEN * num_nonces,
     );
     result.compute_usage = safe_add_compute(result.compute_usage, nonce_remove_compute)?;
+    result.gas_key_nonces_removed = num_nonces as u64;
     remove_access_key(state_update, account_id.clone(), public_key.clone());
     account.set_storage_usage(account.storage_usage().saturating_sub(gas_key_storage_cost(
         &config.fees,
@@ -164,6 +187,8 @@ pub(crate) fn action_add_key(
     }
 
     let fee_config = &apply_state.config.fees;
+    let initial_nonce =
+        initial_nonce_value(apply_state.block_height, apply_state.current_protocol_version);
 
     if let Some(gas_key_info) = add_key.access_key.gas_key_info() {
         add_gas_key(
@@ -174,7 +199,7 @@ pub(crate) fn action_add_key(
             &add_key.public_key,
             &add_key.access_key,
             gas_key_info,
-            apply_state.block_height,
+            initial_nonce,
         )?;
     } else {
         add_regular_key(
@@ -184,7 +209,7 @@ pub(crate) fn action_add_key(
             account_id,
             &add_key.public_key,
             &add_key.access_key,
-            apply_state.block_height,
+            initial_nonce,
         )?;
     }
 
@@ -199,7 +224,7 @@ fn add_gas_key(
     public_key: &PublicKey,
     access_key: &AccessKey,
     gas_key_info: &GasKeyInfo,
-    block_height: BlockHeight,
+    initial_nonce: Nonce,
 ) -> Result<(), StorageError> {
     // For gas keys, nonce stored on access key is not used and should always be zero
     let mut access_key = access_key.clone();
@@ -208,9 +233,8 @@ fn add_gas_key(
 
     // Set up nonces for gas key
     let num_nonces = gas_key_info.num_nonces;
-    let nonce = initial_nonce_value(block_height);
     for i in 0..num_nonces {
-        set_gas_key_nonce(state_update, account_id.clone(), public_key.clone(), i, nonce);
+        set_gas_key_nonce(state_update, account_id.clone(), public_key.clone(), i, initial_nonce);
     }
 
     account.set_storage_usage(
@@ -234,10 +258,10 @@ fn add_regular_key(
     account_id: &AccountId,
     public_key: &PublicKey,
     access_key: &AccessKey,
-    block_height: BlockHeight,
+    initial_nonce: Nonce,
 ) -> Result<(), StorageError> {
     let mut access_key = access_key.clone();
-    access_key.nonce = initial_nonce_value(block_height);
+    access_key.nonce = initial_nonce;
     set_access_key(state_update, account_id.clone(), public_key.clone(), &access_key);
 
     account.set_storage_usage(
@@ -339,11 +363,12 @@ mod tests {
     use super::*;
     use crate::ActionResult;
     use crate::ApplyState;
-    use crate::actions_test_utils::{setup_account, test_delete_account};
+    use crate::actions_test_utils::{setup_account, setup_account_with_tries, test_delete_account};
     use crate::config::storage_removes_compute;
     use crate::state_viewer::TrieViewer;
+    use crate::state_viewer::errors::ViewAccessKeyError;
     use near_crypto::{InMemorySigner, KeyType, PublicKeyHandle};
-    use near_parameters::RuntimeConfig;
+    use near_parameters::{RuntimeConfig, RuntimeConfigStore};
     use near_primitives::account::{
         AccessKey, AccessKeyPermission, Account, AccountContract, GasKeyInfo,
     };
@@ -358,8 +383,12 @@ mod tests {
         AccountId, Balance, BlockHeight, EpochId, NonceIndex, StateChangeCause,
     };
     use near_primitives::version::PROTOCOL_VERSION;
-    use near_store::{ShardUId, TrieUpdate, get_access_key, get_account, get_gas_key_nonce};
+    use near_store::{
+        ShardTries, ShardUId, Trie, TrieUpdate, get_access_key, get_account, get_gas_key_nonce,
+        set_access_key, set_account,
+    };
     use std::collections::HashSet;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     const TEST_NUM_NONCES: NonceIndex = 2;
@@ -384,7 +413,6 @@ mod tests {
         ApplyState {
             apply_reason: ApplyChunkReason::UpdateTrackedShard,
             block_height,
-            prev_block_hash: CryptoHash::default(),
             shard_id: ShardUId::single_shard().shard_id(),
             epoch_id: EpochId::default(),
             epoch_height: 3,
@@ -392,9 +420,12 @@ mod tests {
             block_timestamp: 1,
             gas_limit: None,
             random_seed: CryptoHash::default(),
-            current_protocol_version: 1,
+            prev_block: Default::default(),
+            current_protocol_version: PROTOCOL_VERSION,
             config: Arc::new(RuntimeConfig::test()),
+            config_store: Arc::new(RuntimeConfigStore::test()),
             next_wasm_config: None,
+            vm_generation: Default::default(),
             cache: None,
             is_new_chunk: false,
             save_receipt_to_tx: false,
@@ -469,8 +500,7 @@ mod tests {
         );
 
         // Check gas key nonces were initialized
-        let expected_nonce = (TEST_GAS_KEY_BLOCK_HEIGHT - 1)
-            * near_primitives::account::AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER;
+        let expected_nonce = initial_nonce_value(TEST_GAS_KEY_BLOCK_HEIGHT, PROTOCOL_VERSION);
         for i in 0..gas_key_info.num_nonces {
             let gas_key_nonce =
                 get_gas_key_nonce(&state_update, &account_id, &gas_key_public_key, i)
@@ -570,6 +600,7 @@ mod tests {
             &mut result,
             &account_id,
             &action,
+            PROTOCOL_VERSION,
         )
         .unwrap();
         assert!(result.result.is_ok(), "result error: {:?}", result.result);
@@ -624,6 +655,7 @@ mod tests {
             &mut result,
             &account_id,
             &action,
+            PROTOCOL_VERSION,
         )
         .unwrap();
         assert!(result.result.is_ok());
@@ -658,6 +690,7 @@ mod tests {
             &mut result,
             &account_id,
             &action,
+            PROTOCOL_VERSION,
         )
         .unwrap();
         assert_eq!(
@@ -687,7 +720,6 @@ mod tests {
             &account_id,
             AccountContract::from_local_code_hash(CryptoHash::default()),
             100,
-            PROTOCOL_VERSION,
             &mut state_update,
         );
         assert!(action_result.result.is_ok());
@@ -734,7 +766,6 @@ mod tests {
             &account_id,
             AccountContract::from_local_code_hash(CryptoHash::default()),
             100,
-            PROTOCOL_VERSION,
             &mut state_update,
         );
         assert!(action_result.result.is_ok());
@@ -770,7 +801,7 @@ mod tests {
         let expected = GasKeyInfo { num_nonces: TEST_NUM_NONCES, balance: Balance::ZERO };
         assert_eq!(gas_key_info, &expected);
 
-        let expected_nonce = initial_nonce_value(TEST_GAS_KEY_BLOCK_HEIGHT);
+        let expected_nonce = initial_nonce_value(TEST_GAS_KEY_BLOCK_HEIGHT, PROTOCOL_VERSION);
         let view_nonces = viewer
             .view_gas_key_nonces(&state_update, &account_id, &gas_key_public_key)
             .expect("expected to find gas key nonces");
@@ -778,10 +809,14 @@ mod tests {
         assert_eq!(view_nonces, expected_nonces);
     }
 
+    /// Gas keys store their nonces as extra rows under the `ACCESS_KEY` column
+    /// (the access-key key plus a `NonceIndex` suffix). Those rows must be
+    /// filtered out, so each gas key appears in the listing exactly once.
     #[test]
     fn test_view_access_keys_returns_gas_keys() {
         let (account_id, public_key, access_key) = test_account_keys();
-        let mut state_update = setup_account(&account_id, &public_key, &access_key);
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_id, &public_key, &access_key);
         let mut account = get_account(&state_update, &account_id).unwrap().unwrap();
 
         let gas_key_public_key1 =
@@ -793,17 +828,183 @@ mod tests {
                 .public_key();
         add_gas_key_to_account(&mut state_update, &mut account, &account_id, &gas_key_public_key2);
 
-        let viewer = TrieViewer::default();
-        let access_keys = viewer
-            .view_access_keys(&state_update, &account_id)
+        let trie = commit_to_view_trie(&tries, state_update);
+        let (access_keys, last_key) = TrieViewer::default()
+            .view_access_keys(&trie, &account_id, None, None)
             .expect("expected to find access keys");
-        let public_keys =
-            access_keys.into_iter().map(|(pk, _)| pk).collect::<HashSet<PublicKeyHandle>>();
-        let expected_public_keys = vec![public_key, gas_key_public_key1, gas_key_public_key2]
-            .into_iter()
-            .map(PublicKeyHandle::from)
-            .collect::<HashSet<PublicKeyHandle>>();
-        assert_eq!(public_keys, expected_public_keys);
+        assert_eq!(last_key, None, "unpaginated listing should not return a cursor");
+
+        let expected: HashSet<PublicKeyHandle> =
+            [public_key, gas_key_public_key1, gas_key_public_key2]
+                .into_iter()
+                .map(PublicKeyHandle::from)
+                .collect();
+        // Length check before de-duplicating: each gas key also has
+        // `TEST_NUM_NONCES` nonce rows, so a broken nonce filter would return its
+        // handle more than once — which the set comparison alone would hide.
+        assert_eq!(access_keys.len(), expected.len(), "gas-key nonce rows were not filtered out");
+        let returned: HashSet<PublicKeyHandle> =
+            access_keys.into_iter().map(|(pk, _)| pk).collect();
+        assert_eq!(returned, expected);
+    }
+
+    /// A listing must be bounded to the requested account and never leak another
+    /// account's keys. The second account's id has the first's id as a byte
+    /// prefix.
+    #[test]
+    fn test_view_access_keys_excludes_other_accounts() {
+        let account_a: AccountId = "alice.near".parse().unwrap();
+        let account_b: AccountId = "alice.nearby".parse().unwrap();
+
+        let setup_pk = PublicKey::from_seed(KeyType::ED25519, "a_setup");
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_a, &setup_pk, &AccessKey::full_access());
+
+        let mut expected: HashSet<PublicKeyHandle> = HashSet::new();
+        expected.insert(PublicKeyHandle::from(setup_pk));
+        expected.extend(seed_extra_keys(&mut state_update, &account_a, 3));
+
+        // A second account sharing a leading substring, with its own key.
+        let account_b_obj =
+            Account::new(Balance::from_yoctonear(100), Balance::ZERO, AccountContract::None, 100);
+        set_account(&mut state_update, account_b.clone(), &account_b_obj);
+        let b_only = PublicKey::from_seed(KeyType::ED25519, "b_only_key");
+        set_access_key(&mut state_update, account_b, b_only.clone(), &AccessKey::full_access());
+
+        let trie = commit_to_view_trie(&tries, state_update);
+        let (access_keys, last_key) = TrieViewer::default()
+            .view_access_keys(&trie, &account_a, None, None)
+            .expect("listing account_a should succeed");
+        assert_eq!(last_key, None);
+        let returned: HashSet<PublicKeyHandle> =
+            access_keys.into_iter().map(|(pk, _)| pk).collect();
+        assert!(
+            !returned.contains(&PublicKeyHandle::from(b_only)),
+            "another account's key leaked into the listing"
+        );
+        assert_eq!(returned, expected, "listing must return exactly account_a's keys");
+    }
+
+    fn viewer_with_limit(limit: u32) -> TrieViewer {
+        TrieViewer::new(RuntimeConfigStore::new(), None, limit, None)
+    }
+
+    /// Commits `state_update`'s overlay writes to its backing store and returns a
+    /// read-only view `Trie` at the resulting state root, mirroring the
+    /// production view path (which iterates a committed trie with no overlay).
+    fn commit_to_view_trie(tries: &ShardTries, mut state_update: TrieUpdate) -> Trie {
+        state_update.commit(StateChangeCause::InitialState);
+        let trie_changes = state_update.finalize().unwrap().trie_changes;
+        let mut store_update = tries.store_update();
+        let root = tries.apply_all(&trie_changes, ShardUId::single_shard(), &mut store_update);
+        store_update.commit();
+        tries.get_view_trie_for_shard(ShardUId::single_shard(), root)
+    }
+
+    /// Seeds `count` extra plain full-access keys on top of the account's setup
+    /// key, returning their handles.
+    fn seed_extra_keys(
+        state_update: &mut TrieUpdate,
+        account_id: &AccountId,
+        count: usize,
+    ) -> Vec<PublicKeyHandle> {
+        let access_key = AccessKey::full_access();
+        (0..count)
+            .map(|i| {
+                let pk = PublicKey::from_seed(KeyType::ED25519, &format!("extra_key_{i}"));
+                set_access_key(state_update, account_id.clone(), pk.clone(), &access_key);
+                PublicKeyHandle::from(pk)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_view_access_keys_unpaginated_over_limit_errors() {
+        let (account_id, public_key, access_key) = test_account_keys();
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_id, &public_key, &access_key);
+        // Setup provides 1 key; add 6 more -> 7 total, over the limit of 5.
+        seed_extra_keys(&mut state_update, &account_id, 6);
+
+        let trie = commit_to_view_trie(&tries, state_update);
+        let err = viewer_with_limit(5)
+            .view_access_keys(&trie, &account_id, None, None)
+            .expect_err("unpaginated listing over the limit should error");
+        assert!(
+            matches!(err, ViewAccessKeyError::TooManyAccessKeys { limit: 5, .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_view_access_keys_unpaginated_at_limit_ok() {
+        let (account_id, public_key, access_key) = test_account_keys();
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_id, &public_key, &access_key);
+        // Setup provides 1 key; add 4 more -> exactly 5, at the limit.
+        seed_extra_keys(&mut state_update, &account_id, 4);
+
+        let trie = commit_to_view_trie(&tries, state_update);
+        let (keys, last_key) = viewer_with_limit(5)
+            .view_access_keys(&trie, &account_id, None, None)
+            .expect("exactly-at-limit unpaginated listing should succeed");
+        assert_eq!(keys.len(), 5);
+        assert_eq!(last_key, None, "a complete listing should not return a cursor");
+    }
+
+    #[test]
+    fn test_view_access_keys_paginated_request_over_limit_clamps() {
+        let (account_id, public_key, access_key) = test_account_keys();
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_id, &public_key, &access_key);
+        seed_extra_keys(&mut state_update, &account_id, 6);
+
+        let trie = commit_to_view_trie(&tries, state_update);
+        let (keys, last_key) = viewer_with_limit(5)
+            .view_access_keys(&trie, &account_id, None, NonZeroU32::new(6))
+            .expect("a page larger than the max should be clamped, not rejected");
+        assert_eq!(keys.len(), 5, "page should be clamped to the configured max");
+        assert!(last_key.is_some(), "a truncated listing should return a resume cursor");
+    }
+
+    /// Walks the whole list page by page against a configured limit: the first
+    /// page passes an explicit `limit`; resumed pages default their page size to
+    /// the config max. Checks full coverage with no duplicates or omissions, and
+    /// that gas-key-nonce rows are filtered across page boundaries.
+    #[test]
+    fn test_view_access_keys_paginated_walk() {
+        let (account_id, public_key, access_key) = test_account_keys();
+        let (tries, mut state_update) =
+            setup_account_with_tries(&account_id, &public_key, &access_key);
+        let mut account = get_account(&state_update, &account_id).unwrap().unwrap();
+
+        let mut expected: HashSet<PublicKeyHandle> = HashSet::new();
+        expected.insert(PublicKeyHandle::from(public_key));
+        expected.extend(seed_extra_keys(&mut state_update, &account_id, 20));
+        for i in 0..3 {
+            let pk = PublicKey::from_seed(KeyType::ED25519, &format!("gas_key_{i}"));
+            add_gas_key_to_account(&mut state_update, &mut account, &account_id, &pk);
+            expected.insert(PublicKeyHandle::from(pk));
+        }
+
+        let trie = commit_to_view_trie(&tries, state_update);
+        let viewer = viewer_with_limit(5);
+        let mut collected: HashSet<PublicKeyHandle> = HashSet::new();
+        // First page uses an explicit limit; resumes default to the config max.
+        let (mut page, mut cursor) = viewer
+            .view_access_keys(&trie, &account_id, None, NonZeroU32::new(5))
+            .expect("first page should succeed");
+        loop {
+            assert!(page.len() <= 5, "no page may exceed the config limit");
+            for (pk, _) in page {
+                assert!(collected.insert(pk), "a key was returned on more than one page");
+            }
+            let Some(after) = cursor else { break };
+            (page, cursor) = viewer
+                .view_access_keys(&trie, &account_id, Some(&after), None)
+                .expect("resume should succeed");
+        }
+        assert_eq!(collected, expected, "paged walk did not cover the full key set exactly");
     }
 
     fn transfer_to_gas_key(
@@ -1062,6 +1263,7 @@ mod tests {
             &mut result,
             &account_id,
             &action,
+            PROTOCOL_VERSION,
         )
         .unwrap();
         assert_eq!(
@@ -1102,6 +1304,7 @@ mod tests {
             &mut result,
             &account_id,
             &action,
+            PROTOCOL_VERSION,
         )
         .unwrap();
         assert!(result.result.is_ok());
@@ -1139,7 +1342,6 @@ mod tests {
             &account_id,
             AccountContract::from_local_code_hash(CryptoHash::default()),
             100,
-            PROTOCOL_VERSION,
             &mut state_update,
         );
         let expected_total =
@@ -1183,7 +1385,6 @@ mod tests {
             &account_id,
             AccountContract::from_local_code_hash(CryptoHash::default()),
             100,
-            PROTOCOL_VERSION,
             &mut state_update,
         );
         assert!(action_result.result.is_ok());

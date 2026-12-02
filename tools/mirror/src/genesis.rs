@@ -1,6 +1,9 @@
-use near_crypto::PublicKey;
-use near_primitives::action::delegate::{DelegateAction, SignedDelegateAction};
-use near_primitives::receipt::{DataReceiver, Receipt, ReceiptEnum};
+use near_crypto::{InMemorySigner, PublicKey, SecretKey};
+use near_primitives::action::delegate::{
+    DelegateAction, DelegateActionV2, SignedDelegateAction, VersionedDelegateActionRef,
+    VersionedSignedDelegateAction,
+};
+use near_primitives::receipt::{AuthorizationContext, DataReceiver, Receipt, ReceiptEnum};
 use near_primitives::state_record::StateRecord;
 use near_primitives::transaction::{Action, AddKeyAction, DeleteAccountAction, DeleteKeyAction};
 use near_primitives::types::AccountId;
@@ -39,13 +42,53 @@ fn map_action(
             Some(Action::DeleteAccount(DeleteAccountAction { beneficiary_id }))
         }
         Action::Delegate(delegate) => {
-            if delegate_allowed {
-                map_delegate_action(delegate, secret, default_key)
-            } else {
+            if !delegate_allowed {
                 // This should not happen, but we handle the case here defensively
                 tracing::warn!(target: "mirror", ?delegate, "a delegate action was contained inside another delegate action");
-                None
+                return None;
             }
+            let resign = |action: DelegateAction, key: SecretKey| {
+                let tx_hash = action.get_nep461_hash();
+                let signature = key.sign(tx_hash.as_ref());
+                Action::Delegate(Box::new(SignedDelegateAction {
+                    delegate_action: action,
+                    signature,
+                }))
+            };
+            map_delegate_action((&delegate.delegate_action).into(), secret, default_key, resign)
+        }
+        Action::DelegateV2(delegate) => {
+            if !delegate_allowed {
+                // This should not happen, but we handle the case here defensively
+                tracing::warn!(target: "mirror", ?delegate, "a delegate action was contained inside another delegate action");
+                return None;
+            }
+            let versioned_nonce =
+                VersionedDelegateActionRef::from(&delegate.delegate_action).nonce();
+            let resign = move |action: DelegateAction, key: SecretKey| {
+                let signer = InMemorySigner::from_secret_key(action.sender_id.clone(), key);
+                let DelegateAction {
+                    sender_id,
+                    receiver_id,
+                    actions,
+                    nonce: _,
+                    max_block_height,
+                    public_key,
+                } = action;
+                let delegate_action = DelegateActionV2 {
+                    sender_id,
+                    receiver_id,
+                    actions,
+                    nonce: versioned_nonce,
+                    max_block_height,
+                    public_key,
+                };
+                Action::DelegateV2(Box::new(VersionedSignedDelegateAction::sign(
+                    &signer,
+                    delegate_action.into(),
+                )))
+            };
+            map_delegate_action((&delegate.delegate_action).into(), secret, default_key, resign)
         }
         // We don't want to mess with the set of validators in the target chain
         Action::Stake(_) => None,
@@ -53,12 +96,15 @@ fn map_action(
     }
 }
 
+/// Shared key/account remapping for delegate-style actions. `resign` rebuilds
+/// the signed action from the mapped inner action and the mapped signing key.
 fn map_delegate_action(
-    delegate: &SignedDelegateAction,
+    delegate_action: VersionedDelegateActionRef<'_>,
     secret: Option<&[u8; crate::secret::SECRET_LEN]>,
     default_key: &PublicKey,
+    resign: impl FnOnce(DelegateAction, SecretKey) -> Action,
 ) -> Option<Action> {
-    let source_actions = delegate.delegate_action.get_actions();
+    let source_actions = delegate_action.get_actions();
     let mut actions = Vec::with_capacity(source_actions.len());
 
     let mut account_created = false;
@@ -92,34 +138,35 @@ fn map_delegate_action(
             .unwrap(),
         );
     }
-    let mapped_key = crate::key_mapping::map_key(&delegate.delegate_action.public_key, secret);
+    let mapped_key = crate::key_mapping::map_key(delegate_action.public_key(), secret);
     let mapped_action = DelegateAction {
-        sender_id: crate::key_mapping::map_account(&delegate.delegate_action.sender_id, secret),
-        receiver_id: crate::key_mapping::map_account(&delegate.delegate_action.receiver_id, secret),
+        sender_id: crate::key_mapping::map_account(delegate_action.sender_id(), secret),
+        receiver_id: crate::key_mapping::map_account(delegate_action.receiver_id(), secret),
         actions,
-        nonce: delegate.delegate_action.nonce,
-        max_block_height: delegate.delegate_action.max_block_height,
+        nonce: delegate_action.nonce().nonce(),
+        max_block_height: delegate_action.max_block_height(),
         public_key: mapped_key.public_key(),
     };
-    let tx_hash = mapped_action.get_nep461_hash();
-    let d = SignedDelegateAction {
-        delegate_action: mapped_action,
-        signature: mapped_key.sign(tx_hash.as_ref()),
-    };
-    Some(Action::Delegate(Box::new(d)))
+    Some(resign(mapped_action, mapped_key))
 }
 
 // map all the account IDs and keys in this receipt and its actions, and skip any stake actions
 fn map_action_receipt(
     signer_id: &mut AccountId,
-    signer_public_key: &mut PublicKey,
+    signer_public_key: Option<&mut PublicKey>,
+    refund_to: Option<&mut AccountId>,
     output_data_receivers: &mut [DataReceiver],
     actions: &mut Vec<Action>,
     secret: Option<&[u8; crate::secret::SECRET_LEN]>,
     default_key: &PublicKey,
 ) {
     *signer_id = crate::key_mapping::map_account(signer_id, secret);
-    *signer_public_key = crate::key_mapping::map_key(signer_public_key, secret).public_key();
+    if let Some(signer_public_key) = signer_public_key {
+        *signer_public_key = crate::key_mapping::map_key(signer_public_key, secret).public_key();
+    }
+    if let Some(refund_to) = refund_to {
+        *refund_to = crate::key_mapping::map_account(refund_to, secret);
+    }
     for receiver in output_data_receivers {
         receiver.receiver_id = crate::key_mapping::map_account(&receiver.receiver_id, secret);
     }
@@ -164,7 +211,8 @@ pub fn map_receipt(
         ReceiptEnum::Action(r) | ReceiptEnum::PromiseYield(r) => {
             map_action_receipt(
                 &mut r.signer_id,
-                &mut r.signer_public_key,
+                Some(&mut r.signer_public_key),
+                None,
                 &mut r.output_data_receivers,
                 &mut r.actions,
                 secret,
@@ -174,7 +222,23 @@ pub fn map_receipt(
         ReceiptEnum::ActionV2(r) | ReceiptEnum::PromiseYieldV2(r) => {
             map_action_receipt(
                 &mut r.signer_id,
-                &mut r.signer_public_key,
+                Some(&mut r.signer_public_key),
+                r.refund_to.as_mut(),
+                &mut r.output_data_receivers,
+                &mut r.actions,
+                secret,
+                default_key,
+            );
+        }
+        ReceiptEnum::ActionV3(r) | ReceiptEnum::PromiseYieldV3(r) => {
+            let signer_public_key = match &mut r.authorization_context {
+                AuthorizationContext::AccessKey(signer_public_key) => Some(signer_public_key),
+                AuthorizationContext::ExternalContractCall => None,
+            };
+            map_action_receipt(
+                &mut r.signer_id,
+                signer_public_key,
+                r.refund_to.as_mut(),
                 &mut r.output_data_receivers,
                 &mut r.actions,
                 secret,
@@ -212,16 +276,7 @@ pub(crate) fn map_records<P: AsRef<Path>>(
     near_chain_configs::stream_records_from_file(reader, |mut r| {
         match &mut r {
             StateRecord::AccessKey { account_id, public_key, access_key } => {
-                // TODO(post-quantum): Mirror does not yet support post-quantum keys;
-                // bail loudly if we hit one, matching the panic in
-                // key_mapping.rs.
-                let Some(full_pk) = public_key.full_pubkey() else {
-                    panic!(
-                        "mirror: cannot transform an ML-DSA-65 hash-form access \
-                         key entry for {account_id}",
-                    );
-                };
-                let replacement = crate::key_mapping::map_key(&full_pk, secret.as_ref());
+                let replacement = crate::key_mapping::map_key_handle(public_key, secret.as_ref());
                 let new_record = StateRecord::access_key(
                     crate::key_mapping::map_account(&account_id, secret.as_ref()),
                     &replacement.public_key(),
@@ -238,14 +293,7 @@ pub(crate) fn map_records<P: AsRef<Path>>(
                 records_seq.serialize_element(&new_record).unwrap();
             }
             StateRecord::GasKeyNonce { account_id, public_key, index, nonce } => {
-                // TODO(post-quantum): same as the AccessKey arm above.
-                let Some(full_pk) = public_key.full_pubkey() else {
-                    panic!(
-                        "mirror: cannot transform an ML-DSA-65 hash-form gas \
-                         key nonce entry for {account_id}",
-                    );
-                };
-                let replacement = crate::key_mapping::map_key(&full_pk, secret.as_ref());
+                let replacement = crate::key_mapping::map_key_handle(public_key, secret.as_ref());
                 let new_record = StateRecord::gas_key_nonce(
                     crate::key_mapping::map_account(&account_id, secret.as_ref()),
                     &replacement.public_key(),
@@ -310,14 +358,15 @@ pub(crate) fn map_records<P: AsRef<Path>>(
 
 #[cfg(test)]
 mod test {
-    use near_crypto::{KeyType, SecretKey};
+    use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
     use near_primitives::account::{AccessKeyPermission, FunctionCallPermission, GasKeyInfo};
     use near_primitives::action::delegate::{DelegateAction, SignedDelegateAction};
     use near_primitives::hash::CryptoHash;
     use near_primitives::receipt::{ActionReceipt, Receipt, ReceiptEnum, ReceiptV0};
     use near_primitives::state_record::StateRecord;
+    use near_primitives::test_utils::account_new;
     use near_primitives::transaction::{Action, AddKeyAction, CreateAccountAction};
-    use near_primitives::types::Balance;
+    use near_primitives::types::{AccountId, Balance};
     use near_primitives_core::account::AccessKey;
 
     #[test]
@@ -523,10 +572,7 @@ mod test {
         let records = vec![
             StateRecord::Account {
                 account_id: "alice.near".parse().unwrap(),
-                account: near_primitives::test_utils::account_new(
-                    Balance::from_yoctonear(1_000_000),
-                    near_primitives::hash::CryptoHash::default(),
-                ),
+                account: account_new(Balance::from_yoctonear(1_000_000), CryptoHash::default()),
             },
             StateRecord::gas_key_nonce("alice.near".parse().unwrap(), &public_key, 3, 42),
         ];
@@ -555,10 +601,7 @@ mod test {
         let records = vec![
             StateRecord::Account {
                 account_id: "bob.near".parse().unwrap(),
-                account: near_primitives::test_utils::account_new(
-                    Balance::from_yoctonear(1_000_000),
-                    near_primitives::hash::CryptoHash::default(),
-                ),
+                account: account_new(Balance::from_yoctonear(1_000_000), CryptoHash::default()),
             },
             StateRecord::access_key(
                 "bob.near".parse().unwrap(),
@@ -591,5 +634,44 @@ mod test {
         // GasKeyFullAccess record should not suppress adding a full default access
         // key for mirror purposes.
         assert!(has_default_full_access_key(&out));
+    }
+
+    /// An account whose only full access key is post-quantum.
+    #[test]
+    fn test_map_records_mldsa65_access_key() {
+        let secret_key = SecretKey::from_seed(KeyType::MLDSA65, "pq-key");
+        let public_key = secret_key.public_key();
+        let account_id: AccountId = "pq.near".parse().unwrap();
+
+        let records = vec![
+            StateRecord::Account {
+                account_id: account_id.clone(),
+                account: account_new(Balance::from_yoctonear(1_000_000), CryptoHash::default()),
+            },
+            StateRecord::access_key(account_id, &public_key, AccessKey::full_access()),
+        ];
+        let out = run_map_records(&records);
+
+        // The forked state carries a mapped ML-DSA-65 key, not the source one.
+        let forked_handle = out
+            .iter()
+            .find_map(|r| match r {
+                StateRecord::AccessKey { public_key, access_key, .. }
+                    if access_key.permission == AccessKeyPermission::FullAccess
+                        && matches!(public_key, PublicKeyHandle::MlDsa65(_)) =>
+                {
+                    Some(public_key.clone())
+                }
+                _ => None,
+            })
+            .expect("mapped ML-DSA-65 access key should be in output");
+        assert_ne!(forked_handle, (&public_key).into());
+
+        // And it's the key mirror signs replayed transactions with.
+        let mapped_key = crate::key_mapping::map_key(&public_key, None);
+        assert_eq!(forked_handle, (&mapped_key.public_key()).into());
+
+        // The account already has a full access key, so no default one is added.
+        assert!(!has_default_full_access_key(&out));
     }
 }

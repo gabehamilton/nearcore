@@ -5,15 +5,12 @@ use near_client::Client;
 use near_o11y::testonly::init_test_logger;
 use near_parameters::config::TEST_CONFIG_YIELD_TIMEOUT_LENGTH;
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
-use near_primitives::action::{Action, FunctionCallAction};
+use near_primitives::action::Action;
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ReceiptEnum, ReceiptToTxInfo, VersionedReceiptEnum};
-use near_primitives::test_utils::create_user_test_signer;
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::trie_key::{TrieKey, col, trie_key_parsers};
 use near_primitives::types::{AccountId, Balance, ShardId};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::FinalExecutionStatus;
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
@@ -21,15 +18,24 @@ use near_store::{ShardUId, Trie, TrieDBStorage};
 use std::str::FromStr;
 use std::sync::Arc;
 
-// The height of the block in which the promise yield is created.
-const YIELD_CREATE_HEIGHT: u64 = 4;
+// The exec height of the yield_create function-call receipt itself. Each "real" receipt
+// also produces a price_surplus refund receipt that consumes an extra block, so this is
+// delayed by one block because we wait for the deploy_contract refund receipt before
+// submitting the yield tx.
+fn yield_create_height() -> u64 {
+    5
+}
 
 // The height of the next block after environment setup is complete.
-const NEXT_BLOCK_HEIGHT_AFTER_SETUP: u64 = 5;
+fn next_block_height_after_setup() -> u64 {
+    yield_create_height() + 1
+}
 
 // The height of the block in which we expect the yield timeout to trigger,
 // producing a YieldResume receipt.
-const YIELD_TIMEOUT_HEIGHT: u64 = YIELD_CREATE_HEIGHT + TEST_CONFIG_YIELD_TIMEOUT_LENGTH;
+fn yield_timeout_height() -> u64 {
+    yield_create_height() + TEST_CONFIG_YIELD_TIMEOUT_LENGTH
+}
 
 /// Helper function which checks the outgoing receipts from the latest executed block.
 /// Returns yield data ids for all PromiseYield and PromiseResume receipts.
@@ -76,7 +82,6 @@ pub(crate) fn get_yield_data_ids_in_latest_state(env: &TestLoopEnv) -> Vec<Crypt
     get_yield_data_ids_in_state(client, latest_state_root, shard_uid)
 }
 
-/// Get the latest available state root.
 fn get_latest_state_state_root(
     client: &Client,
     latest_block_hash: CryptoHash,
@@ -109,7 +114,7 @@ fn get_yield_data_ids_in_state(
     let trie_storage = Arc::new(TrieDBStorage::new(store.trie_store(), shard_uid));
     let trie = Trie::new(trie_storage, state_root, None);
     let locked_trie = trie.lock_for_iter();
-    let mut iter = locked_trie.iter().unwrap();
+    let mut iter = locked_trie.iter();
     iter.seek_prefix(&[col::PROMISE_YIELD_RECEIPT]).unwrap();
 
     let mut result = vec![];
@@ -138,7 +143,7 @@ fn get_promise_yield_statuses_in_state(
     let trie_storage = Arc::new(TrieDBStorage::new(store.trie_store(), shard_uid));
     let trie = Trie::new(trie_storage, state_root, None);
     let locked_trie = trie.lock_for_iter();
-    let mut iter = locked_trie.iter().unwrap();
+    let mut iter = locked_trie.iter();
     iter.seek_prefix(&[col::PROMISE_YIELD_STATUS]).unwrap();
 
     let mut result = vec![];
@@ -176,7 +181,6 @@ fn prepare_env_with_yield(
     init_test_logger();
 
     let test_account: AccountId = "test0".parse().unwrap();
-    let test_account_signer = create_user_test_signer(&test_account).into();
 
     let runtime_config = RuntimeConfig::test();
     assert_eq!(
@@ -197,24 +201,15 @@ fn prepare_env_with_yield(
 
     assert_eq!(env.validator().head().height, 0);
 
-    let genesis_block = env.validator().client().chain.get_block_by_height(0).unwrap();
-
     // Submit transaction deploying contract to test0
-    let deploy_contract_tx = SignedTransaction::deploy_contract(
-        1,
-        &test_account,
-        near_test_contracts::rs_contract().into(),
-        &test_account_signer,
-        *genesis_block.hash(),
-    );
+    let deploy_contract_tx = env.validator().tx_deploy_test_contract(&test_account);
     env.validator().submit_tx(deploy_contract_tx.clone());
 
-    // Allow two blocks to execute for the contract to be deployed.
-    env.validator_runner().run_until_executed_height(2);
+    // Allow enough blocks for the contract to be deployed (and for the price_surplus refund
+    // receipt to be processed).
+    env.validator_runner().run_until_executed_height(3);
     assert!(matches!(
         env.validator()
-            .client()
-            .chain
             .get_final_transaction_result(&deploy_contract_tx.get_hash())
             .unwrap()
             .status,
@@ -222,43 +217,28 @@ fn prepare_env_with_yield(
     ));
 
     // Submit transaction making a function call which will invoke yield create
-    let yield_transaction = SignedTransaction::from_actions(
-        10,
-        test_account.clone(),
-        test_account,
-        &test_account_signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_yield_create_return_promise".to_string(),
-            args: anticipated_yield_payload,
-            gas: Gas::from_teragas(300),
-            deposit: Balance::ZERO,
-        }))],
-        *genesis_block.hash(),
+    let yield_transaction = env.validator().tx_from_actions(
+        &test_account,
+        &test_account,
+        vec![Action::function_call(
+            "call_yield_create_return_promise",
+            anticipated_yield_payload,
+            Gas::from_teragas(300),
+        )],
     );
-    let yield_tx_hash = yield_transaction.get_hash();
-    env.validator().submit_tx(yield_transaction);
-    env.validator_runner().run_until_executed_height(4);
+    let yield_tx_hash = env.validator().submit_tx(yield_transaction);
+    env.validator_runner().run_until_executed_height(yield_create_height());
     assert!(matches!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::Started,
     ));
 
-    let yield_data_ids = if ProtocolFeature::InstantPromiseYield.enabled(PROTOCOL_VERSION) {
-        // After InstantPromiseYield, the PromiseYield receipt is immediately processed and saved in the state.
-        get_yield_data_ids_in_latest_state(&env)
-    } else {
-        // Before InstantPromiseYield, the PromiseYield receipt was sent as an outgoing receipt.
-        find_yield_data_ids_from_latest_block(&env)
-    };
+    // The PromiseYield receipt is immediately processed and saved in the state.
+    let yield_data_ids = get_yield_data_ids_in_latest_state(&env);
     assert_eq!(yield_data_ids.len(), 1);
 
     let last_block_height = env.validator().last_executed().height;
-    assert_eq!(NEXT_BLOCK_HEIGHT_AFTER_SETUP, last_block_height + 1);
+    assert_eq!(next_block_height_after_setup(), last_block_height + 1);
 
     (env, yield_tx_hash, yield_data_ids[0])
 }
@@ -268,24 +248,21 @@ fn invoke_yield_resume(
     data_id: CryptoHash,
     yield_payload: Vec<u8>,
 ) -> CryptoHash {
-    let signer = create_user_test_signer(&AccountId::from_str("test0").unwrap());
-    let genesis_block = env.validator().client().chain.get_block_by_height(0).unwrap();
+    let test_account = AccountId::from_str("test0").unwrap();
 
-    let resume_transaction = SignedTransaction::from_actions(
-        200,
-        "test0".parse().unwrap(),
-        "test0".parse().unwrap(),
-        &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_yield_resume".to_string(),
-            args: yield_payload.into_iter().chain(data_id.as_bytes().iter().cloned()).collect(),
-            gas: Gas::from_teragas(300),
-            deposit: Balance::ZERO,
-        }))],
-        *genesis_block.hash(),
+    let resume_transaction = env.validator().tx_from_actions(
+        &test_account,
+        &test_account,
+        vec![Action::function_call(
+            "call_yield_resume",
+            yield_payload
+                .into_iter()
+                .chain(data_id.as_bytes().iter().cloned())
+                .collect::<Vec<u8>>(),
+            Gas::from_teragas(300),
+        )],
     );
-    let tx_hash = resume_transaction.get_hash();
-    env.validator().submit_tx(resume_transaction);
+    let tx_hash = env.validator().submit_tx(resume_transaction);
     tx_hash
 }
 
@@ -294,22 +271,13 @@ fn invoke_yield_resume(
 /// Note that these transactions start to be processed in the *second* block produced after they are
 /// inserted to client 0's mempool.
 fn create_congestion(env: &TestLoopEnv) {
-    let signer = create_user_test_signer(&AccountId::from_str("test0").unwrap());
-    let genesis_block = env.validator().client().chain.get_block_by_height(0).unwrap();
+    let test_account = AccountId::from_str("test0").unwrap();
 
-    for i in 0..25 {
-        let signed_transaction = SignedTransaction::from_actions(
-            i + 100,
-            "test0".parse().unwrap(),
-            "test0".parse().unwrap(),
-            &signer,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "epoch_height".to_string(),
-                args: vec![],
-                gas: Gas::from_gas(100),
-                deposit: Balance::ZERO,
-            }))],
-            *genesis_block.hash(),
+    for _ in 0..25 {
+        let signed_transaction = env.validator().tx_from_actions(
+            &test_account,
+            &test_account,
+            vec![Action::function_call("epoch_height", vec![], Gas::from_gas(100))],
         );
         env.validator().submit_tx(signed_transaction);
     }
@@ -320,47 +288,32 @@ fn create_congestion(env: &TestLoopEnv) {
 #[test]
 fn test_simple_yield_timeout() {
     let (mut env, yield_tx_hash, data_id) = prepare_env_with_yield(vec![], None);
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
     // Advance through the blocks during which the yield will await resumption
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..YIELD_TIMEOUT_HEIGHT {
+    for block_height in next_block_height_after_setup()..yield_timeout_height() {
         env.validator_runner().run_until_head_height(block_height);
 
         // The transaction will not have a result until the timeout is reached
         assert_eq!(
-            env.validator()
-                .client()
-                .chain
-                .get_partial_transaction_result(&yield_tx_hash)
-                .unwrap()
-                .status,
+            env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::Started
         );
     }
 
     // When this block executes, the timeout is processed, producing a YieldResume receipt.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT);
+    env.validator_runner().run_until_executed_height(yield_timeout_height());
     // Checks that the anticipated YieldResume receipt was produced.
     assert_eq!(find_yield_data_ids_from_latest_block(&env), vec![data_id]);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::Started
     );
 
     // When this block executes, the resume receipt is applied and the callback will execute.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT + 1);
+    env.validator_runner().run_until_executed_height(yield_timeout_height() + 1);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::SuccessValue(vec![0u8]),
     );
 
@@ -371,16 +324,14 @@ fn test_simple_yield_timeout() {
 /// In this test, we introduce congestion and verify that the timeout execution is
 /// delayed as expected, but ultimately succeeds without error.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_yield_timeout_under_congestion() {
     let (mut env, yield_tx_hash, _) = prepare_env_with_yield(vec![], Some(10_000_000_000_000));
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
     // By introducing congestion, we can delay the yield timeout
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..(YIELD_TIMEOUT_HEIGHT + 3) {
-        // Submit txns to congest the block at height YIELD_TIMEOUT_HEIGHT and delay the timeout
-        if block_height == YIELD_TIMEOUT_HEIGHT - 1 {
+    for block_height in next_block_height_after_setup()..(yield_timeout_height() + 3) {
+        // Submit txns to congest the block at height yield_timeout_height() and delay the timeout
+        if block_height == yield_timeout_height() - 1 {
             create_congestion(&env);
         }
 
@@ -388,12 +339,7 @@ fn test_yield_timeout_under_congestion() {
 
         // The transaction will not have a result until the timeout is reached
         assert_eq!(
-            env.validator()
-                .client()
-                .chain
-                .get_partial_transaction_result(&yield_tx_hash)
-                .unwrap()
-                .status,
+            env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::Started
         );
     }
@@ -401,8 +347,7 @@ fn test_yield_timeout_under_congestion() {
     // Advance until the congestion clears and the yield callback is executed.
     env.validator_runner().run_until(
         |node| {
-            let tx_status =
-                node.client().chain.get_partial_transaction_result(&yield_tx_hash).unwrap().status;
+            let tx_status = node.get_partial_transaction_result(&yield_tx_hash).unwrap().status;
 
             if tx_status == FinalExecutionStatus::Started {
                 return false;
@@ -422,11 +367,11 @@ fn test_yield_timeout_under_congestion() {
 fn test_yield_resume_just_before_timeout() {
     let yield_payload = vec![6u8; 16];
     let (mut env, yield_tx_hash, data_id) = prepare_env_with_yield(yield_payload.clone(), None);
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..YIELD_TIMEOUT_HEIGHT {
-        // Submit txn so that yield_resume is invoked in the block at height YIELD_TIMEOUT_HEIGHT
-        if block_height == YIELD_TIMEOUT_HEIGHT - 1 {
+    for block_height in next_block_height_after_setup()..yield_timeout_height() {
+        // Submit txn so that yield_resume is invoked in the block at height yield_timeout_height()
+        if block_height == yield_timeout_height() - 1 {
             invoke_yield_resume(&env, data_id, yield_payload.clone());
         }
 
@@ -434,39 +379,24 @@ fn test_yield_resume_just_before_timeout() {
 
         // The transaction will not have a result until the yield execution is resumed
         assert_eq!(
-            env.validator()
-                .client()
-                .chain
-                .get_partial_transaction_result(&yield_tx_hash)
-                .unwrap()
-                .status,
+            env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::Started
         );
     }
 
     // When this block executes `yield_resume` host function is invoked, producing a YieldResume receipt.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT);
+    env.validator_runner().run_until_executed_height(yield_timeout_height());
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::Started
     );
     // Here we expect two receipts to be produced; one from yield_resume and one from timeout.
     assert_eq!(find_yield_data_ids_from_latest_block(&env), vec![data_id, data_id]);
 
     // When this block executes, the resume receipt is applied and the callback is executed with the resume payload.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT + 1);
+    env.validator_runner().run_until_executed_height(yield_timeout_height() + 1);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::SuccessValue(vec![16u8]),
     );
 
@@ -476,18 +406,16 @@ fn test_yield_resume_just_before_timeout() {
 /// In this test we introduce congestion to delay the yield timeout so that we can invoke
 /// yield resume after the timeout height has passed.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_yield_resume_after_timeout_height() {
     let yield_payload = vec![6u8; 16];
     let (mut env, yield_tx_hash, data_id) =
         prepare_env_with_yield(yield_payload.clone(), Some(10_000_000_000_000));
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
     // By introducing congestion, we can delay the yield timeout
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..(YIELD_TIMEOUT_HEIGHT + 3) {
-        // Submit txns to congest the block at height YIELD_TIMEOUT_HEIGHT and delay the timeout
-        if block_height == YIELD_TIMEOUT_HEIGHT - 1 {
+    for block_height in next_block_height_after_setup()..(yield_timeout_height() + 3) {
+        // Submit txns to congest the block at height yield_timeout_height() and delay the timeout
+        if block_height == yield_timeout_height() - 1 {
             create_congestion(&env);
         }
 
@@ -495,12 +423,7 @@ fn test_yield_resume_after_timeout_height() {
 
         // The transaction will not have a result until the timeout is reached
         assert_eq!(
-            env.validator()
-                .client()
-                .chain
-                .get_partial_transaction_result(&yield_tx_hash)
-                .unwrap()
-                .status,
+            env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::Started
         );
     }
@@ -510,8 +433,7 @@ fn test_yield_resume_after_timeout_height() {
     // Advance until the congestion clears and the yield callback is executed.
     env.validator_runner().run_until(
         |node| {
-            let tx_status =
-                node.client().chain.get_partial_transaction_result(&yield_tx_hash).unwrap().status;
+            let tx_status = node.get_partial_transaction_result(&yield_tx_hash).unwrap().status;
 
             if tx_status == FinalExecutionStatus::Started {
                 return false;
@@ -526,7 +448,7 @@ fn test_yield_resume_after_timeout_height() {
     assert_no_promise_yield_status_in_state(&env);
 }
 
-/// In this test there is no block produced at height YIELD_TIMEOUT_HEIGHT.
+/// In this test there is no block produced at height yield_timeout_height().
 #[test]
 #[cfg(feature = "test_features")]
 fn test_skip_timeout_height() {
@@ -534,67 +456,52 @@ fn test_skip_timeout_height() {
     use near_chain::Error;
 
     let (mut env, yield_tx_hash, data_id) = prepare_env_with_yield(vec![], None);
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
     // Advance through the blocks during which the yield will await resumption
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..YIELD_TIMEOUT_HEIGHT {
+    for block_height in next_block_height_after_setup()..yield_timeout_height() {
         env.validator_runner().run_until_head_height(block_height);
 
         // The transaction will not have a result until the timeout is reached
         assert_eq!(
-            env.validator()
-                .client()
-                .chain
-                .get_partial_transaction_result(&yield_tx_hash)
-                .unwrap()
-                .status,
+            env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::Started
         );
     }
 
-    // Skip the timeout height and produce a block at height YIELD_TIMEOUT_HEIGHT + 1.
+    // Skip the timeout height and produce a block at height yield_timeout_height() + 1.
     // We still expect the timeout to be processed and produce a YieldResume receipt.
-    assert_eq!(env.validator().head().height, YIELD_TIMEOUT_HEIGHT - 1);
-    // Produce block at YIELD_TIMEOUT_HEIGHT+1 using the one at YIELD_TIMEOUT_HEIGHT-1 as the previous block.
+    assert_eq!(env.validator().head().height, yield_timeout_height() - 1);
+    // Produce block at yield_timeout_height()+1 using the one at yield_timeout_height()-1 as the previous block.
     env.validator_mut().client_actor().adv_produce_blocks_on(
         1,
         true,
         near_client::client_actor::AdvProduceBlockHeightSelection::SelectedHeightOnLatestKnown {
-            produced_block_height: YIELD_TIMEOUT_HEIGHT + 1,
+            produced_block_height: yield_timeout_height() + 1,
         },
     );
     env.validator_runner()
-        .run_until_head_height_with_timeout(YIELD_TIMEOUT_HEIGHT + 1, Duration::seconds(3));
-    assert_eq!(env.validator().head().height, YIELD_TIMEOUT_HEIGHT + 1);
+        .run_until_head_height_with_timeout(yield_timeout_height() + 1, Duration::seconds(3));
+    assert_eq!(env.validator().head().height, yield_timeout_height() + 1);
     // In spice, this waits for the specified block to execute.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT + 1);
-    // The block at YIELD_TIMEOUT_HEIGHT should be missing.
+    env.validator_runner().run_until_executed_height(yield_timeout_height() + 1);
+    // The block at yield_timeout_height() should be missing.
     assert_matches!(
-        env.validator().client().chain.get_block_by_height(YIELD_TIMEOUT_HEIGHT),
+        env.validator().client().chain.get_block_by_height(yield_timeout_height()),
         Err(Error::DBNotFoundErr(_))
     );
 
     // Checks that the anticipated YieldResume receipt was produced.
     assert_eq!(find_yield_data_ids_from_latest_block(&env), vec![data_id]);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::Started
     );
 
     // When this block executes, the resume receipt is applied and the callback will execute.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT + 2);
+    env.validator_runner().run_until_executed_height(yield_timeout_height() + 2);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::SuccessValue(vec![0u8]),
     );
 
@@ -630,28 +537,23 @@ fn find_promise_resume_receipt_ids_from_latest_block(env: &TestLoopEnv) -> Vec<C
 #[test]
 fn test_yield_timeout_resume_receipt_has_receipt_to_tx() {
     let (mut env, yield_tx_hash, _data_id) = prepare_env_with_yield(vec![], None);
-    assert!(NEXT_BLOCK_HEIGHT_AFTER_SETUP < YIELD_TIMEOUT_HEIGHT);
+    assert!(next_block_height_after_setup() < yield_timeout_height());
 
     // Advance through blocks before timeout.
-    for block_height in NEXT_BLOCK_HEIGHT_AFTER_SETUP..YIELD_TIMEOUT_HEIGHT {
+    for block_height in next_block_height_after_setup()..yield_timeout_height() {
         env.validator_runner().run_until_head_height(block_height);
     }
 
     // When this block executes, the timeout fires, producing a PromiseResume receipt.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT);
+    env.validator_runner().run_until_executed_height(yield_timeout_height());
     let resume_receipt_ids = find_promise_resume_receipt_ids_from_latest_block(&env);
     assert_eq!(resume_receipt_ids.len(), 1, "expected exactly one PromiseResume receipt");
     let resume_receipt_id = resume_receipt_ids[0];
 
     // When this block executes, the resume receipt is applied and the callback executes.
-    env.validator_runner().run_until_executed_height(YIELD_TIMEOUT_HEIGHT + 1);
+    env.validator_runner().run_until_executed_height(yield_timeout_height() + 1);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::SuccessValue(vec![0u8]),
     );
 

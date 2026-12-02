@@ -4,8 +4,9 @@ use near_client::ViewClientActor;
 use near_crypto::SecretKey;
 use near_parameters::RuntimeConfigView;
 use near_primitives::hash::CryptoHash;
-use near_primitives::types::Balance;
-use near_primitives::views::{ActionView, SignedTransactionView};
+use near_primitives::types::AccountId;
+use near_primitives::types::{Balance, BlockReference};
+use near_primitives::views::{AccountView, ActionView, SignedTransactionView};
 use std::collections::HashMap;
 
 pub async fn test_convert_block_changes_to_transactions(
@@ -29,6 +30,8 @@ pub async fn test_convert_block_changes_to_transactions(
                     storage_usage: 200000,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -46,6 +49,8 @@ pub async fn test_convert_block_changes_to_transactions(
                     storage_usage: 200000,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -61,6 +66,8 @@ pub async fn test_convert_block_changes_to_transactions(
                     storage_usage: 200000,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -78,6 +85,8 @@ pub async fn test_convert_block_changes_to_transactions(
                     storage_usage: 200000,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -93,6 +102,8 @@ pub async fn test_convert_block_changes_to_transactions(
             storage_usage: 200000,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
     accounts_previous_state.insert(
@@ -105,6 +116,8 @@ pub async fn test_convert_block_changes_to_transactions(
             storage_usage: 200000,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
     let transactions = convert_block_changes_to_transactions(
@@ -141,6 +154,43 @@ pub async fn test_convert_block_changes_to_transactions(
         "nfvalidator2_action_receipt_gas_reward_transaction",
         nfvalidator2_action_receipt_gas_reward_transaction
     );
+}
+
+pub async fn test_query_gas_key_info(view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>) {
+    // Known account with a normal (non-gas) access key: the loop terminates and
+    // reports no gas-key balance instead of erroring.
+    let balance = crate::gas_key_utils::query_gas_key_balance(
+        BlockReference::latest(),
+        "test".parse().unwrap(),
+        view_client_addr,
+    )
+    .await
+    .expect("querying a known account's gas-key balance should succeed");
+    assert_eq!(balance, Balance::ZERO, "account has no gas keys");
+
+    // Unknown account: the UnknownAccount branch yields an empty balance rather
+    // than an error.
+    let balance = crate::gas_key_utils::query_gas_key_balance(
+        BlockReference::latest(),
+        "nonexistent.near".parse().unwrap(),
+        view_client_addr,
+    )
+    .await
+    .expect("querying an unknown account should succeed with zero balance");
+    assert_eq!(balance, Balance::ZERO);
+
+    // The multi-account wrapper runs one paginated query per account and
+    // aggregates the results; both known accounts resolve to empty gas-key maps.
+    let info = crate::gas_key_utils::GasKeyInfo::query(
+        BlockReference::latest(),
+        ["test".parse().unwrap(), "test2".parse().unwrap()].into_iter(),
+        view_client_addr.clone(),
+    )
+    .await
+    .expect("multi-account gas-key query should succeed")
+    .into_inner();
+    assert_eq!(info.len(), 2, "one entry per queried account");
+    assert!(info.values().all(|keys| keys.is_empty()), "no gas keys expected");
 }
 
 /// Tests per-receipt gas key balance changes: transfer in, gas deduction, key deletion,
@@ -479,6 +529,8 @@ pub async fn test_stake_gas_prepayment(
                 storage_usage: 0,
                 global_contract_hash: None,
                 global_contract_account_id: None,
+                state: Default::default(),
+                bootstrap_nonce: None,
             },
         },
     }];
@@ -493,6 +545,8 @@ pub async fn test_stake_gas_prepayment(
             storage_usage: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
 
@@ -576,6 +630,8 @@ pub async fn test_function_call_deposit_separation(
                 storage_usage: 0,
                 global_contract_hash: None,
                 global_contract_account_id: None,
+                state: Default::default(),
+                bootstrap_nonce: None,
             },
         },
     }];
@@ -590,6 +646,8 @@ pub async fn test_function_call_deposit_separation(
             storage_usage: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
 
@@ -625,6 +683,59 @@ pub async fn test_function_call_deposit_separation(
         Some(crate::models::OperationMetadataTransferFeeType::GasPrepayment),
         "gas charge op must have GasPrepayment metadata"
     );
+}
+
+/// Tests that an external call's whole change to its contract's balance, its payment and the
+/// deposits of its receipts together, is one transfer with no fee type, as for a receipt's run.
+pub async fn test_external_call_operations(
+    view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
+    runtime_config: &RuntimeConfigView,
+) {
+    let transaction_id = CryptoHash([12u8; 32]);
+    let contract_id: AccountId = "contract.near".parse().unwrap();
+    let exec_to_rx = ExecutionToReceipts::empty()
+        .with_external_calls(HashMap::from([(transaction_id, contract_id.clone())]));
+    let account = |amount| AccountView {
+        amount,
+        code_hash: CryptoHash::default(),
+        locked: Balance::ZERO,
+        storage_paid_at: 0,
+        storage_usage: 0,
+        global_contract_hash: None,
+        global_contract_account_id: None,
+        state: Default::default(),
+        bootstrap_nonce: None,
+    };
+    let previous_amount = Balance::from_near(20);
+    let spent = Balance::from_near(5);
+    let accounts_changes = vec![near_primitives::views::StateChangeWithCauseView {
+        cause: near_primitives::views::StateChangeCauseView::ExternalCallProcessing {
+            transaction_id,
+        },
+        value: near_primitives::views::StateChangeValueView::AccountUpdate {
+            account_id: contract_id.clone(),
+            account: account(previous_amount.checked_sub(spent).unwrap()),
+        },
+    }];
+    let accounts_previous_state = HashMap::from([(contract_id, account(previous_amount))]);
+
+    let mut transactions = convert_block_changes_to_transactions(
+        view_client_addr,
+        runtime_config,
+        &CryptoHash::default(),
+        accounts_changes,
+        accounts_previous_state,
+        exec_to_rx,
+        crate::gas_key_utils::GasKeyInfo::empty(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let ops = transactions.remove(&format!("tx:{}", transaction_id)).unwrap().operations;
+    let [op] = ops.as_slice() else { panic!("expected one op, got {ops:?}") };
+    assert_eq!(op.type_, crate::models::OperationType::Transfer);
+    assert_eq!(op.amount, Some(-crate::models::Amount::from_balance(spent)));
+    assert_eq!(op.metadata.as_ref().and_then(|m| m.transfer_fee_type), None);
 }
 
 /// Tests that execution_status propagates from ExecutionToReceipts statuses
@@ -676,6 +787,8 @@ pub async fn test_execution_status_propagation(
                     storage_usage: 0,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -694,6 +807,8 @@ pub async fn test_execution_status_propagation(
                     storage_usage: 0,
                     global_contract_hash: None,
                     global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
                 },
             },
         },
@@ -710,6 +825,8 @@ pub async fn test_execution_status_propagation(
             storage_usage: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
     accounts_previous_state.insert(
@@ -722,6 +839,8 @@ pub async fn test_execution_status_propagation(
             storage_usage: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: Default::default(),
+            bootstrap_nonce: None,
         },
     );
 

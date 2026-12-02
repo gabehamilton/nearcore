@@ -2,7 +2,6 @@ use crate::chain::{
     NewChunkData, NewChunkResult, OldChunkData, OldChunkResult, ShardContext, StorageContext,
     apply_new_chunk, apply_old_chunk,
 };
-use crate::rayon_spawner::RayonAsyncComputationSpawner;
 use crate::resharding::event_type::ReshardingEventType;
 use crate::resharding::manager::ReshardingManager;
 use crate::sharding::{get_receipts_shuffle_salt, shuffle_receipt_proofs};
@@ -16,9 +15,9 @@ use crate::validate::{
     validate_chunk_with_chunk_extra_and_receipts_root, validate_chunk_with_encoded_merkle_root,
 };
 use crate::{Chain, ChainStore, ChainStoreAccess};
-use itertools::Itertools;
 use lru::LruCache;
 use near_async::futures::AsyncComputationSpawnerExt;
+use near_async::futures::RayonAsyncComputationSpawner;
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
@@ -33,14 +32,14 @@ use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::{
     ChunkStateWitness, EncodedChunkStateWitness,
 };
-use near_primitives::transaction::ValidatedTransaction;
+use near_primitives::transaction::check_external_calls_in_chunk;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{AccountId, ShardId, ShardIndex};
 use near_primitives::utils::compression::CompressedData;
+use near_runtime::SignedValidPeriodTransactions;
 use near_store::flat::BlockInfo;
 use near_store::trie::ops::resharding::RetainMode;
 use near_store::{PartialStorage, Store, Trie};
-use node_runtime::SignedValidPeriodTransactions;
 use parking_lot::Mutex;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::collections::HashMap;
@@ -105,8 +104,9 @@ pub enum ImplicitTransitionParams {
     /// of that chunk and its shard.
     ApplyOldChunk(ApplyChunkBlockContext, ShardUId),
     /// Transition resulted from resharding. Defined by boundary account, mode
-    /// saying which of child shards to retain, and parent shard uid.
-    Resharding(AccountId, RetainMode, ShardUId),
+    /// saying which of child shards to retain, child shard uid, and the
+    /// locally determined boundary block hash.
+    Resharding(AccountId, RetainMode, ShardUId, CryptoHash),
 }
 
 struct StateWitnessBlockRange {
@@ -292,12 +292,14 @@ fn get_resharding_transition(
             params.boundary_account,
             RetainMode::Left,
             shard_uid,
+            *prev_header.hash(),
         )))
     } else if params.right_child_shard == shard_uid {
         Ok(Some(ImplicitTransitionParams::Resharding(
             params.boundary_account,
             RetainMode::Right,
             shard_uid,
+            *prev_header.hash(),
         )))
     } else {
         Ok(None)
@@ -319,11 +321,19 @@ pub fn pre_validate_chunk_state_witness(
     let protocol_version = epoch_manager.get_epoch_info(&epoch_id)?.protocol_version();
     state_witness.chunk_header().validate_version(protocol_version)?;
 
+    // Reject chunks whose newly proposed transactions are not valid for the
+    // active protocol version (e.g. an `EccTransaction` before
+    // `ExternalContractCalls` is enabled). Without this gate, validators
+    // would endorse such a chunk even though the runtime at the active
+    // protocol version cannot apply the transaction — committing a chunk
+    // that nodes then fail to process.
+    //
+    // Signature verification is intentionally skipped here — it is performed
+    // later when the transaction is applied; we only need a cheap, signature-
+    // independent format check at pre-validation.
     let runtime_config = runtime_adapter.get_runtime_config(protocol_version);
     for tx in state_witness.new_transactions() {
-        if let Err(err) =
-            ValidatedTransaction::check_valid_for_config(runtime_config, tx, protocol_version)
-        {
+        if let Err(err) = tx.check_valid_for_config(runtime_config, protocol_version) {
             tracing::debug!(
                 target: "chain",
                 tx_hash = ?tx.get_hash(),
@@ -338,6 +348,21 @@ pub fn pre_validate_chunk_state_witness(
                 err
             )));
         }
+    }
+    // TODO(spice): check the same rules on a chunk's external calls under Spice, in
+    // `validate_chunk_proofs` and `verify_proof_of_invalid_chunk`, before external calls are
+    // enabled under Spice. Apply relies on them: a call refused because the chunk's calls reached
+    // a share counts no compute, so only `max_calls_per_chunk` bounds the work on such calls.
+    // Until then a malicious Spice chunk producer can include as many external calls as fit in
+    // the chunk's transaction bytes, and several calls to one contract, which apply all runs.
+    if let Err(err) =
+        check_external_calls_in_chunk(runtime_config, state_witness.new_transactions())
+    {
+        tracing::debug!(target: "chain", protocol_version, ?err, "new external calls are invalid");
+        return Err(Error::InvalidChunkStateWitness(format!(
+            "new external calls are invalid for protocol version {}: {}",
+            protocol_version, err
+        )));
     }
 
     // First, go back through the blockchain history to locate the last new chunk
@@ -385,18 +410,7 @@ pub fn pre_validate_chunk_state_witness(
         } else {
             let prev_block_header =
                 store.get_block_header(last_chunk_block.header().prev_hash())?;
-            state_witness
-                .transactions()
-                .iter()
-                .map(|t| {
-                    store
-                        .check_transaction_validity_period(
-                            &prev_block_header,
-                            t.transaction.block_hash(),
-                        )
-                        .is_ok()
-                })
-                .collect_vec()
+            store.compute_transaction_validity(&prev_block_header, state_witness.transactions())
         }
     };
 
@@ -446,7 +460,7 @@ pub fn pre_validate_chunk_state_witness(
 /// Validate that receipt proofs contain the receipts that should be applied during the
 /// transition proven by ChunkStateWitness. The receipts are extracted from the proofs
 /// and arranged in the order in which they should be applied during the transition.
-fn validate_source_receipt_proofs(
+pub(crate) fn validate_source_receipt_proofs(
     epoch_manager: &dyn EpochManagerAdapter,
     source_receipt_proofs: &HashMap<ChunkHash, ReceiptProof>,
     receipt_source_blocks: &[Arc<Block>],
@@ -674,6 +688,12 @@ pub fn validate_chunk_state_witness_impl(
         .into_iter()
         .zip(state_witness.implicit_transitions().into_iter())
     {
+        let transition_block_hash = match &implicit_transition_params {
+            ImplicitTransitionParams::ApplyOldChunk(..) => transition.block_hash,
+            ImplicitTransitionParams::Resharding(_, _, _, boundary_block_hash) => {
+                *boundary_block_hash
+            }
+        };
         let (shard_uid, new_state_root, new_congestion_info) = match implicit_transition_params {
             ImplicitTransitionParams::ApplyOldChunk(block, shard_uid) => {
                 let shard_context = ShardContext { shard_uid, should_apply_chunk: false };
@@ -703,19 +723,23 @@ pub fn validate_chunk_state_witness_impl(
                 boundary_account,
                 retain_mode,
                 child_shard_uid,
+                boundary_block_hash,
             ) => {
                 let old_root = *chunk_extra.state_root();
                 let partial_storage = PartialStorage { nodes: transition.base_state.clone() };
-                let parent_trie = Trie::from_recorded_storage(partial_storage, old_root, true);
+                let parent_trie = Trie::from_recorded_storage(partial_storage, old_root);
 
                 // Update the congestion info based on the parent shard. It's
                 // important to do this step before the `retain_split_shard`
                 // because only the parent trie has the needed information.
-                let epoch_id = epoch_manager.get_epoch_id(&block_hash)?;
+                //
+                // The boundary block is the last block of the old epoch. Resolve
+                // both shard layouts from it, matching the producer.
+                let epoch_id = epoch_manager.get_epoch_id(&boundary_block_hash)?;
                 let parent_shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
                 let parent_congestion_info = chunk_extra.congestion_info();
 
-                let child_epoch_id = epoch_manager.get_next_epoch_id(&block_hash)?;
+                let child_epoch_id = epoch_manager.get_next_epoch_id(&boundary_block_hash)?;
                 let child_shard_layout = epoch_manager.get_shard_layout(&child_epoch_id)?;
                 let child_congestion_info = ReshardingManager::get_child_congestion_info(
                     &parent_trie,
@@ -742,7 +766,7 @@ pub fn validate_chunk_state_witness_impl(
             return Err(Error::InvalidChunkStateWitness(format!(
                 "Post state root {:?} for implicit transition at block {:?} to shard {:?}, does not match expected state root {:?}",
                 chunk_extra.state_root(),
-                transition.block_hash,
+                transition_block_hash,
                 shard_uid,
                 transition.post_state_root
             )));
@@ -920,5 +944,130 @@ impl Chain {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::get_chain_with_genesis;
+    use near_async::time::Clock;
+    use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
+    use near_parameters::RuntimeConfig;
+    use near_parameters::config::ExternalCallsConfig;
+    use near_primitives::transaction::{EccTransaction, TransactionEnvelope};
+    use near_primitives::types::EpochId;
+    use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, ProtocolVersion};
+
+    /// Pre-validates a witness for the first chunk on top of genesis, on a chain running the given
+    /// protocol version. It is valid, except for what `new_transactions` may cause.
+    fn pre_validate_witness(
+        protocol_version: ProtocolVersion,
+        new_transactions: Vec<TransactionEnvelope>,
+    ) -> Result<PreValidationOutput, Error> {
+        let genesis = TestGenesisBuilder::new()
+            .protocol_version(protocol_version)
+            .validators_spec(ValidatorsSpec::desired_roles(&["test0"], &[]))
+            .build();
+        let chain = get_chain_with_genesis(Clock::real(), genesis);
+        let genesis_block = chain.genesis_block();
+        let chunk_header = ShardChunkHeader::new_dummy(
+            1,
+            ShardId::new(0),
+            *genesis_block.hash(),
+            protocol_version,
+        );
+        let applied_receipts_hash = hash(&borsh::to_vec(&Vec::<Receipt>::new()).unwrap());
+        let witness = ChunkStateWitness::new(
+            EpochId::default(),
+            chunk_header,
+            Default::default(),
+            Default::default(),
+            applied_receipts_hash,
+            vec![],
+            vec![],
+            new_transactions,
+        );
+        pre_validate_chunk_state_witness(
+            &witness,
+            chain.chain_store(),
+            genesis_block,
+            chain.epoch_manager.as_ref(),
+            chain.runtime_adapter.as_ref(),
+        )
+    }
+
+    fn test_ecc() -> TransactionEnvelope {
+        ecc_to("contract.near", 3)
+    }
+
+    fn ecc_to(contract_id: &str, payload_len: usize) -> TransactionEnvelope {
+        EccTransaction::new(contract_id.parse().unwrap(), vec![1; payload_len]).into()
+    }
+
+    /// Pre-validates a witness at the latest protocol version with `new_transactions`, and
+    /// asserts that it is rejected.
+    fn assert_pre_validation_rejects(new_transactions: Vec<TransactionEnvelope>) {
+        let result = pre_validate_witness(PROTOCOL_VERSION, new_transactions);
+        assert!(
+            matches!(result, Err(Error::InvalidChunkStateWitness(_))),
+            "unexpected result: {:?}",
+            result.err()
+        );
+    }
+
+    /// The external calls config the witness is checked against.
+    fn external_calls_config() -> ExternalCallsConfig {
+        RuntimeConfig::test_protocol_version(PROTOCOL_VERSION).external_calls_config
+    }
+
+    #[test]
+    fn test_pre_validation_rejects_ecc_before_feature() {
+        // A chain cannot run above the binary's protocol version, so on a stable build this is
+        // `PROTOCOL_VERSION` itself.
+        let feature_version = ProtocolFeature::ExternalContractCalls.protocol_version();
+        let protocol_version = PROTOCOL_VERSION.min(feature_version - 1);
+
+        // Without the ECC the witness is valid, so the ECC is the only possible reason to fail.
+        let result = pre_validate_witness(protocol_version, vec![]);
+        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+
+        let result = pre_validate_witness(protocol_version, vec![test_ecc()]);
+        assert!(
+            matches!(result, Err(Error::InvalidChunkStateWitness(_))),
+            "unexpected result: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn test_pre_validation_accepts_ecc_at_feature() {
+        let result = pre_validate_witness(PROTOCOL_VERSION, vec![test_ecc()]);
+        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_pre_validation_rejects_oversized_ecc() {
+        let max_call_size = usize::try_from(external_calls_config().max_call_size).unwrap();
+        // The payload alone is past the limit.
+        assert_pre_validation_rejects(vec![ecc_to("contract.near", max_call_size)]);
+    }
+
+    #[test]
+    fn test_pre_validation_rejects_eccs_past_size_share() {
+        let config = RuntimeConfig::test_protocol_version(PROTOCOL_VERSION);
+        let share = config.external_calls_config.transactions_size_share(&config.witness_config);
+        let max_call_size = config.external_calls_config.max_call_size;
+        // Calls of half the per-call limit, each valid alone, to as many contracts as it takes
+        // to pass the share.
+        let payload_len = usize::try_from(max_call_size / 2).unwrap();
+        let num_calls = share / (max_call_size / 2) + 1;
+        let eccs = (0..num_calls).map(|i| ecc_to(&format!("contract{i}.near"), payload_len));
+        assert_pre_validation_rejects(eccs.collect());
+    }
+
+    #[test]
+    fn test_pre_validation_rejects_two_eccs_to_one_contract() {
+        assert_pre_validation_rejects(vec![ecc_to("contract.near", 1), ecc_to("contract.near", 2)]);
     }
 }

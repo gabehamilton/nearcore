@@ -91,6 +91,14 @@ impl SpiceCoreStatements {
         Self(statements)
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn iter(&self) -> std::slice::Iter<'_, SpiceCoreStatement> {
         self.0.iter()
     }
@@ -181,6 +189,17 @@ impl BlockBody {
             BlockBody::V1(body) => &body.vrf_proof,
             BlockBody::V2(body) => &body.vrf_proof,
             BlockBody::V3(body) => &body.vrf_proof,
+        }
+    }
+
+    /// Whether the body carries any of the deprecated challenges.
+    #[inline]
+    pub fn challenges_present(&self) -> bool {
+        #[allow(deprecated)]
+        match self {
+            BlockBody::V1(body) => !body.challenges.is_empty(),
+            BlockBody::V2(body) => !body.challenges.is_empty(),
+            BlockBody::V3(_) => false,
         }
     }
 

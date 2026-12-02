@@ -5,7 +5,9 @@ use crate::logic::types::ActionIndex;
 use near_crypto::PublicKey;
 use near_primitives_core::hash::{CryptoHash, YieldId};
 use near_primitives_core::types::{AccountId, Balance, Gas, GasWeight, Nonce, NonceIndex};
-use std::borrow::Cow;
+use near_primitives_core::universal_state_init::{
+    DecodeMode, RawStateInit, StateInitError, UniversalStateInitCounts,
+};
 
 /// Representation of the address slice of guest memory.
 #[derive(Clone, Copy)]
@@ -33,66 +35,6 @@ impl MemSlice {
         let start = T::try_from(self.ptr).map_err(|_| ())?;
         Ok(start..end)
     }
-}
-
-/// An abstraction over the memory of the smart contract.
-pub trait MemoryLike {
-    /// Returns success if the memory interval is completely inside smart
-    /// contract’s memory.
-    ///
-    /// You often don’t need to use this method since other methods will perform
-    /// the check, however it may be necessary to prevent potential denial of
-    /// service attacks.  See [`Self::read_memory`] for description.
-    fn fits_memory(&self, slice: MemSlice) -> Result<(), ()>;
-
-    /// Returns view of the content of the given memory interval.
-    ///
-    /// Not all implementations support borrowing the memory directly.  In those
-    /// cases, the data is copied into a vector.
-    fn view_memory(&self, slice: MemSlice) -> Result<Cow<'_, [u8]>, ()>;
-
-    /// Reads the content of the given memory interval.
-    ///
-    /// Returns error if the memory interval isn’t completely inside the smart
-    /// contract memory.
-    ///
-    /// # Potential denial of service
-    ///
-    /// Note that improper use of this function may lead to denial of service
-    /// attacks.  For example, consider the following function:
-    ///
-    /// ```
-    /// # use near_vm_runner::logic::{MemoryLike, MemSlice};
-    ///
-    /// fn read_vec(mem: &dyn MemoryLike, slice: MemSlice) -> Result<Vec<u8>, ()> {
-    ///     let mut vec = vec![0; slice.len()?];
-    ///     mem.read_memory(slice.ptr, &mut vec[..])?;
-    ///     Ok(vec)
-    /// }
-    /// ```
-    ///
-    /// If attacker controls length argument, it may cause attempt at allocation
-    /// of arbitrarily-large buffer and crash the program.  In situations like
-    /// this, it’s necessary to use [`Self::fits_memory`] method to verify that
-    /// the length is valid.  For example:
-    ///
-    /// ```
-    /// # use near_vm_runner::logic::{MemoryLike, MemSlice};
-    ///
-    /// fn read_vec(mem: &dyn MemoryLike, slice: MemSlice) -> Result<Vec<u8>, ()> {
-    ///     mem.fits_memory(slice)?;
-    ///     let mut vec = vec![0; slice.len()?];
-    ///     mem.read_memory(slice.ptr, &mut vec[..])?;
-    ///     Ok(vec)
-    /// }
-    /// ```
-    fn read_memory(&self, offset: u64, buffer: &mut [u8]) -> Result<(), ()>;
-
-    /// Writes the buffer into the smart contract memory.
-    ///
-    /// Returns error if the memory interval isn’t completely inside the smart
-    /// contract memory.
-    fn write_memory(&mut self, offset: u64, buffer: &[u8]) -> Result<(), ()>;
 }
 
 pub type Result<T, E = VMLogicError> = ::std::result::Result<T, E>;
@@ -262,6 +204,9 @@ pub trait External {
     /// Size of the recorded trie storage proof.
     fn get_recorded_storage_size(&self) -> usize;
 
+    /// Size of the recorded trie storage proof before the receipt execution started.
+    fn storage_proof_size_before_receipt(&self) -> usize;
+
     /// Returns the validator stake for given account in the current epoch.
     /// If the account is not a validator, returns `None`.
     fn validator_stake(&self, account_id: &AccountId) -> Result<Option<Balance>>;
@@ -269,7 +214,6 @@ pub trait External {
     /// Returns total stake of validators in the current epoch.
     fn validator_total_stake(&self) -> Result<Balance>;
 
-    /// Returns the chain ID of the current chain.
     fn chain_id(&self) -> String;
 
     /// Create an action receipt which will be executed after all the receipts identified by
@@ -321,7 +265,7 @@ pub trait External {
     /// This function shall return `Ok(true)` if the data dependency of the yield receipt has been
     /// successfully resolved.
     ///
-    /// If given `data_id` was not produced by a call to `yield_create_action_receipt`, or the data
+    /// If given `data_id` was not produced by a call to `create_promise_yield_receipt`, or the data
     /// dependency could not be resolved for any other reason (e.g. because it timed out,)
     /// `Ok(false)` is returned.
     ///
@@ -452,13 +396,55 @@ pub trait External {
         value: Vec<u8>,
     ) -> Result<(), VMLogicError>;
 
+    /// Checks that `state_init` is the canonical borsh of a `UniversalStateInit`,
+    /// i.e. exactly what the action validation accepts from
+    /// `CanonicalUniversalStateInit` on. The host only asks from then on.
+    ///
+    /// Decoding is a host-side concern, see [`Self::state_init_send_counts`].
+    fn check_state_init(&self, state_init: &RawStateInit) -> Result<(), StateInitError>;
+
+    /// The counts to charge a contract for passing `state_init` to a `UniversalStateInit`
+    /// action, before the payload has been validated. `mode` is the one the protocol
+    /// version calls for. For an accepted payload this is what the action is priced on.
+    ///
+    /// Decoding is a host-side concern: the typed form carries public key handles,
+    /// whose types live outside this crate. Split from the append so the caller can
+    /// charge before the action exists, rather than relying on a failed charge
+    /// discarding a receipt it has already been added to.
+    fn state_init_send_counts(
+        &self,
+        state_init: &RawStateInit,
+        mode: DecodeMode,
+    ) -> UniversalStateInitCounts;
+
+    /// Attach a `UniversalStateInit` action, built from the bytes a contract
+    /// supplied, to an existing receipt.
+    ///
+    /// The bytes go into the action verbatim, because the account the receipt
+    /// targets is identified by exactly them.
+    ///
+    /// # Arguments
+    ///
+    /// * `receipt_index` - an index of Receipt to append an action
+    /// * `state_init`    - the borsh of a `UniversalStateInit`
+    /// * `amount`        - how much NEAR to attach to the initialization
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `receipt_index` does not refer to a known receipt.
+    fn append_action_universal_state_init(
+        &mut self,
+        receipt_index: ReceiptIndex,
+        state_init: RawStateInit,
+        amount: Balance,
+    );
+
     /// Attach the [`FunctionCallAction`] action to an existing receipt.
     ///
     /// `prepaid_gas` and `gas_weight` can either be specified or both. If a `gas_weight` is
-    /// specified, the action should be allocated gas in
-    /// [`distribute_unused_gas`](Self::distribute_unused_gas).
+    /// specified, the action should be allocated gas when unused gas is distributed.
     ///
-    /// For more information, see [super::VMLogic::promise_batch_action_function_call_weight].
+    /// For more information, see the `promise_batch_action_function_call_weight` host function.
     ///
     /// # Arguments
     ///
@@ -656,4 +642,6 @@ pub trait External {
     ///
     /// Panics if `ReceiptIndex` is invalid.
     fn set_refund_to(&mut self, receipt_index: ReceiptIndex, refund_to: AccountId);
+
+    fn post_quantum_keys_enabled(&self) -> bool;
 }

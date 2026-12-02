@@ -6,6 +6,7 @@ use near_primitives_core::account::{AccessKey, GasKeyInfo};
 use near_primitives_core::errors::IntegerOverflowError;
 use near_primitives_core::trie_key::access_key_key_len;
 use near_primitives_core::types::{Balance, Compute, Gas, NonceIndex};
+use near_primitives_core::universal_state_init::UniversalStateInitCounts;
 use near_schema_checker_lib::ProtocolSchema;
 use num_rational::Rational32;
 
@@ -50,18 +51,27 @@ impl Fee {
     }
 
     fn test_value(value: u64, factor: u64) -> Self {
+        Self::test_value_detailed(value, value, value, factor)
+    }
+
+    fn test_value_detailed(
+        send_sir_cost: u64,
+        send_not_sir_cost: u64,
+        execution_cost: u64,
+        factor: u64,
+    ) -> Self {
         Self {
             send_sir: FeeComponent::GasAndCompute {
-                gas: Gas::from_gas(value),
-                compute: value * factor,
+                gas: Gas::from_gas(send_sir_cost),
+                compute: send_sir_cost * factor,
             },
             send_not_sir: FeeComponent::GasAndCompute {
-                gas: Gas::from_gas(value),
-                compute: value * factor,
+                gas: Gas::from_gas(send_not_sir_cost),
+                compute: send_not_sir_cost * factor,
             },
             execution: FeeComponent::GasAndCompute {
-                gas: Gas::from_gas(value),
-                compute: value * factor,
+                gas: Gas::from_gas(execution_cost),
+                compute: execution_cost * factor,
             },
         }
     }
@@ -99,6 +109,10 @@ impl ParameterCost {
         let gas = self.gas.checked_mul(rhs)?;
         let compute = self.compute.checked_mul(rhs)?;
         Some(Self { gas, compute })
+    }
+
+    pub fn checked_mul_result(self, rhs: u64) -> Result<Self, IntegerOverflowError> {
+        self.checked_mul(rhs).ok_or(IntegerOverflowError)
     }
 }
 
@@ -145,6 +159,16 @@ impl ExtCostsConfig {
             ExtCosts::keccak256_byte => SAFETY_MULTIPLIER * 7157035,
             ExtCosts::keccak512_base => SAFETY_MULTIPLIER * 1937129412,
             ExtCosts::keccak512_byte => SAFETY_MULTIPLIER * 12216567,
+            // SHA3-256 shares the keccak-f permutation, so it gets the same costs.
+            ExtCosts::sha3_256_base => SAFETY_MULTIPLIER * 1959830425,
+            ExtCosts::sha3_256_byte => SAFETY_MULTIPLIER * 7157035,
+            // SHA3-384/512 share the keccak-f permutation; sha3_512 matches keccak512's rate
+            // exactly and sha3_384's higher rate (104 vs 72 bytes/permutation) makes these values
+            // conservative.
+            ExtCosts::sha3_384_base => SAFETY_MULTIPLIER * 1937129412,
+            ExtCosts::sha3_384_byte => SAFETY_MULTIPLIER * 12216567,
+            ExtCosts::sha3_512_base => SAFETY_MULTIPLIER * 1937129412,
+            ExtCosts::sha3_512_byte => SAFETY_MULTIPLIER * 12216567,
             ExtCosts::ripemd160_base => SAFETY_MULTIPLIER * 284558362,
             ExtCosts::ed25519_verify_base => SAFETY_MULTIPLIER * 1513656750,
             ExtCosts::ed25519_verify_byte => SAFETY_MULTIPLIER * 7157035,
@@ -152,6 +176,14 @@ impl ExtCostsConfig {
             ExtCosts::ecrecover_base => SAFETY_MULTIPLIER * 1121789875000,
             ExtCosts::p256_verify_base => SAFETY_MULTIPLIER * 433_333_333_333,
             ExtCosts::p256_verify_byte => SAFETY_MULTIPLIER * 4_333_333,
+            // based on relative measurements compared to ed25519
+            ExtCosts::ml_dsa_verify_base => SAFETY_MULTIPLIER * 180_000_000_000,
+            ExtCosts::ml_dsa_verify_byte => SAFETY_MULTIPLIER * 3_666_666,
+            // Decode and canonical re-encode, then sha3_256 and the base32 encoding. See
+            // the calibration note in `88.yaml`. Rounded up to a multiple of
+            // `SAFETY_MULTIPLIER`.
+            ExtCosts::universal_state_init_to_account_id_base => SAFETY_MULTIPLIER * 2966666667,
+            ExtCosts::universal_state_init_to_account_id_byte => SAFETY_MULTIPLIER * 27_700_000,
             ExtCosts::log_base => SAFETY_MULTIPLIER * 1181104350,
             ExtCosts::log_byte => SAFETY_MULTIPLIER * 4399597,
             ExtCosts::storage_write_base => SAFETY_MULTIPLIER * 21398912000,
@@ -334,6 +366,16 @@ pub enum ExtCosts {
     p256_verify_base = 85,
     p256_verify_byte = 86,
     yield_create_with_id_base = 87,
+    sha3_256_base = 88,
+    sha3_256_byte = 89,
+    sha3_384_base = 90,
+    sha3_384_byte = 91,
+    sha3_512_base = 92,
+    sha3_512_byte = 93,
+    ml_dsa_verify_base = 94,
+    ml_dsa_verify_byte = 95,
+    universal_state_init_to_account_id_base = 96,
+    universal_state_init_to_account_id_byte = 97,
 }
 
 // Type of an action, used in fees logic.
@@ -379,6 +421,9 @@ pub enum ActionCosts {
     gas_key_transfer_base = 23,
     gas_key_byte = 24,
     gas_key_nonce_write_base = 25,
+    universal_state_init_base = 26,
+    universal_state_init_byte = 27,
+    universal_state_init_entry = 28,
 }
 
 impl ExtCosts {
@@ -413,6 +458,18 @@ impl ExtCosts {
             ExtCosts::keccak256_byte => Parameter::WasmKeccak256Byte,
             ExtCosts::keccak512_base => Parameter::WasmKeccak512Base,
             ExtCosts::keccak512_byte => Parameter::WasmKeccak512Byte,
+            ExtCosts::universal_state_init_to_account_id_base => {
+                Parameter::WasmUniversalStateInitToAccountIdBase
+            }
+            ExtCosts::universal_state_init_to_account_id_byte => {
+                Parameter::WasmUniversalStateInitToAccountIdByte
+            }
+            ExtCosts::sha3_256_base => Parameter::WasmSha3256Base,
+            ExtCosts::sha3_256_byte => Parameter::WasmSha3256Byte,
+            ExtCosts::sha3_384_base => Parameter::WasmSha3384Base,
+            ExtCosts::sha3_384_byte => Parameter::WasmSha3384Byte,
+            ExtCosts::sha3_512_base => Parameter::WasmSha3512Base,
+            ExtCosts::sha3_512_byte => Parameter::WasmSha3512Byte,
             ExtCosts::ripemd160_base => Parameter::WasmRipemd160Base,
             ExtCosts::ripemd160_block => Parameter::WasmRipemd160Block,
             ExtCosts::ecrecover_base => Parameter::WasmEcrecoverBase,
@@ -420,6 +477,8 @@ impl ExtCosts {
             ExtCosts::ed25519_verify_byte => Parameter::WasmEd25519VerifyByte,
             ExtCosts::p256_verify_base => Parameter::WasmP256VerifyBase,
             ExtCosts::p256_verify_byte => Parameter::WasmP256VerifyByte,
+            ExtCosts::ml_dsa_verify_base => Parameter::WasmMlDsaVerifyBase,
+            ExtCosts::ml_dsa_verify_byte => Parameter::WasmMlDsaVerifyByte,
             ExtCosts::log_base => Parameter::WasmLogBase,
             ExtCosts::log_byte => Parameter::WasmLogByte,
             ExtCosts::storage_write_base => Parameter::WasmStorageWriteBase,
@@ -549,8 +608,7 @@ pub struct RuntimeFeesConfig {
     /// `action_receipt_creation`). ed25519/secp256k1 stay 0 for backwards
     /// compatibility; only ML-DSA-65 carries a charge. The signer pays it as
     /// burnt gas when buying the transaction; receipts created from within
-    /// contracts are unaffected (no signing there). All 0 before
-    /// `PostQuantumSignatures`.
+    /// contracts are unaffected (no signing there).
     pub signature_verification_costs: EnumMap<SignatureKind, ParameterCost>,
 }
 
@@ -577,6 +635,11 @@ impl RuntimeFeesConfig {
     /// Convenience constructor to use in tests where the exact gas cost does
     /// not need to correspond to a specific protocol version.
     pub fn test_with_undercharging_factor(factor: u64) -> Self {
+        // The test config has to keep the invariant
+        // `min_gas_purchase_price * create_account.exec >= account_creation_charge` satisfied,
+        // so the `create_account` fee is aligned with the real mainnet protocol values.
+        let create_account_fee =
+            Fee::test_value_detailed(500_000_000_000, 500_000_000_000, 7_200_000_000_000, factor);
         Self {
             storage_usage_config: StorageUsageConfig::test(),
             burnt_gas_reward: Rational32::new(3, 10),
@@ -584,7 +647,7 @@ impl RuntimeFeesConfig {
             gas_refund_penalty: Rational32::new(5, 100),
             min_gas_refund_penalty: Gas::from_teragas(1),
             action_fees: enum_map::enum_map! {
-                ActionCosts::create_account => Fee::test_value(3_850_000_000_000, factor),
+                ActionCosts::create_account => create_account_fee.clone(),
                 ActionCosts::delete_account => Fee::test_value(147489000000, factor),
                 ActionCosts::deploy_contract_base => Fee::test_value(184765750000, factor),
                 ActionCosts::deploy_contract_byte => Fee::test_value(6812999, factor),
@@ -610,6 +673,9 @@ impl RuntimeFeesConfig {
                 ActionCosts::gas_key_transfer_base => Fee::new(115_123_062_500, 115_123_062_500, 235_676_644_250),
                 ActionCosts::gas_key_byte => Fee::new(59_357_464, 59_357_464, 101_435_400),
                 ActionCosts::gas_key_nonce_write_base => Fee::new(0, 0, 64_196_736_000),
+                ActionCosts::universal_state_init_base => Fee::new(500_000_000_000, 500_000_000_000, 7_430_000_000_000),
+                ActionCosts::universal_state_init_byte => Fee::new(78_000_000, 78_000_000, 74_000_000),
+                ActionCosts::universal_state_init_entry => Fee::new(3_100_000_000, 3_100_000_000, 200_000_000_000),
             },
             deploy_global_contract_execution_base: 0,
             deploy_global_contract_execution_per_byte: 0,
@@ -694,28 +760,32 @@ impl StorageUsageConfig {
 /// We can assume that no overflow will happen here.
 pub fn transfer_exec_fee(
     cfg: &RuntimeFeesConfig,
-    eth_implicit_accounts_enabled: bool,
+    universal_accounts_enabled: bool,
     receiver_account_type: AccountType,
 ) -> ParameterCost {
     let transfer_fee = cfg.fee(ActionCosts::transfer).exec_fee();
-    match (eth_implicit_accounts_enabled, receiver_account_type) {
+    let create_account_fee = cfg.fee(ActionCosts::create_account).exec_fee();
+    match receiver_account_type {
         // Regular transfer to a named account.
-        (_, AccountType::NamedAccount) => transfer_fee,
-        // No account will be created, just a regular transfer.
-        (false, AccountType::EthImplicitAccount) => transfer_fee,
-        // Extra fee for the CreateAccount.
-        (true, AccountType::EthImplicitAccount) => {
-            transfer_fee.checked_add(cfg.fee(ActionCosts::create_account).exec_fee()).unwrap()
+        AccountType::NamedAccount => transfer_fee,
+        // Like a deterministic account, the transfer creates it; its keys arrive
+        // later with the state init.
+        AccountType::UniversalAccount if universal_accounts_enabled => {
+            transfer_fee.checked_add(create_account_fee).unwrap()
         }
+        // No account will be created, just a regular transfer.
+        AccountType::UniversalAccount => transfer_fee,
+        // Extra fee for the CreateAccount.
+        AccountType::EthImplicitAccount => transfer_fee.checked_add(create_account_fee).unwrap(),
         // Extra fees for the CreateAccount and AddFullAccessKey.
-        (_, AccountType::NearImplicitAccount) => transfer_fee
-            .checked_add(cfg.fee(ActionCosts::create_account).exec_fee())
+        AccountType::NearImplicitAccount => transfer_fee
+            .checked_add(create_account_fee)
             .unwrap()
             .checked_add(cfg.fee(ActionCosts::add_full_access_key).exec_fee())
             .unwrap(),
         // Extra fees for the implied CreateAccount action.
-        (_, AccountType::NearDeterministicAccount) => {
-            transfer_fee.checked_add(cfg.fee(ActionCosts::create_account).exec_fee()).unwrap()
+        AccountType::NearDeterministicAccount => {
+            transfer_fee.checked_add(create_account_fee).unwrap()
         }
     }
 }
@@ -723,29 +793,33 @@ pub fn transfer_exec_fee(
 pub fn transfer_send_fee(
     cfg: &RuntimeFeesConfig,
     sender_is_receiver: bool,
-    eth_implicit_accounts_enabled: bool,
+    universal_accounts_enabled: bool,
     receiver_account_type: AccountType,
 ) -> ParameterCost {
     let transfer_fee = cfg.fee(ActionCosts::transfer).send_fee(sender_is_receiver);
-    match (eth_implicit_accounts_enabled, receiver_account_type) {
+    let create_account_fee = cfg.fee(ActionCosts::create_account).send_fee(sender_is_receiver);
+    match receiver_account_type {
         // Regular transfer to a named account.
-        (_, AccountType::NamedAccount) => transfer_fee,
+        AccountType::NamedAccount => transfer_fee,
+        // Like a deterministic account, the transfer creates it; its keys arrive
+        // later with the state init.
+        AccountType::UniversalAccount if universal_accounts_enabled => {
+            transfer_fee.checked_add(create_account_fee).unwrap()
+        }
         // No account will be created, just a regular transfer.
-        (false, AccountType::EthImplicitAccount) => transfer_fee,
+        AccountType::UniversalAccount => transfer_fee,
         // Extra fee for the CreateAccount.
-        (true, AccountType::EthImplicitAccount) => transfer_fee
-            .checked_add(cfg.fee(ActionCosts::create_account).send_fee(sender_is_receiver))
-            .unwrap(),
+        AccountType::EthImplicitAccount => transfer_fee.checked_add(create_account_fee).unwrap(),
         // Extra fees for the CreateAccount and AddFullAccessKey.
-        (_, AccountType::NearImplicitAccount) => transfer_fee
-            .checked_add(cfg.fee(ActionCosts::create_account).send_fee(sender_is_receiver))
+        AccountType::NearImplicitAccount => transfer_fee
+            .checked_add(create_account_fee)
             .unwrap()
             .checked_add(cfg.fee(ActionCosts::add_full_access_key).send_fee(sender_is_receiver))
             .unwrap(),
         // Extra fees for the implied  CreateAccount action.
-        (_, AccountType::NearDeterministicAccount) => transfer_fee
-            .checked_add(cfg.fee(ActionCosts::create_account).send_fee(sender_is_receiver))
-            .unwrap(),
+        AccountType::NearDeterministicAccount => {
+            transfer_fee.checked_add(create_account_fee).unwrap()
+        }
     }
 }
 
@@ -846,4 +920,63 @@ pub fn gas_key_add_key_exec_fee(
         .checked_mul(num_nonces)
         .unwrap();
     GasKeyAddFee { base, per_byte }
+}
+
+/// What the length of a `UniversalStateInit` payload prices: the action's base
+/// cost, and its per-byte cost. Known without looking inside the payload.
+///
+/// Together with [`universal_state_init_content_terms`] this is the action's whole
+/// fee, as `(cost, units)` pairs. Both sides of the protocol walk these two lists:
+/// `near_runtime::config` sums them into the send and exec fee, and the VM charges
+/// the size terms before it hands a contract's bytes to the host and the content
+/// terms once the counts come back. A term added here is picked up by both, so what
+/// a contract prepays cannot drift from what the action is charged when it runs.
+pub fn universal_state_init_size_terms(num_bytes: u64) -> [(ActionCosts, u64); 2] {
+    [
+        (ActionCosts::universal_state_init_base, 1),
+        (ActionCosts::universal_state_init_byte, num_bytes),
+    ]
+}
+
+/// What the contents of a `UniversalStateInit` payload price, known only once it
+/// has been decoded. See [`universal_state_init_size_terms`].
+pub fn universal_state_init_content_terms(
+    counts: UniversalStateInitCounts,
+) -> [(ActionCosts, u64); 2] {
+    [
+        (ActionCosts::universal_state_init_entry, counts.num_entries),
+        // Each installed key is a full-access key write, priced the same as `AddKey`.
+        (ActionCosts::add_full_access_key, counts.num_keys),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeFeesConfig;
+
+    /// The account type is the same on every protocol version, so a `0u` receiver
+    /// reaches these before the feature activates and must cost a plain transfer.
+    #[test]
+    fn universal_receiver_pays_plain_transfer_until_enabled() {
+        let cfg = RuntimeFeesConfig::test();
+        let transfer_exec = cfg.fee(ActionCosts::transfer).exec_fee();
+        let create_exec = cfg.fee(ActionCosts::create_account).exec_fee();
+
+        assert_eq!(
+            transfer_exec_fee(&cfg, false, AccountType::UniversalAccount),
+            transfer_exec,
+            "a 0u receiver costs a plain transfer before the feature is on"
+        );
+        assert_eq!(
+            transfer_exec_fee(&cfg, true, AccountType::UniversalAccount),
+            transfer_exec.checked_add(create_exec).unwrap(),
+            "and one create_account once it is"
+        );
+        assert_eq!(
+            transfer_exec_fee(&cfg, true, AccountType::NamedAccount),
+            transfer_exec,
+            "the flag on its own does not price another receiver as a creation"
+        );
+    }
 }

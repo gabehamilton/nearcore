@@ -2,14 +2,42 @@ use crate::futures::AsyncComputationSpawner;
 use near_o11y::metrics::{IntGaugeVec, try_create_int_gauge_vec};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::thread::available_parallelism;
 use std::time::Duration;
 #[cfg(unix)]
 use thread_priority::{
     RealtimeThreadSchedulePolicy, ThreadBuilder, ThreadPriority, ThreadSchedulePolicy,
 };
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+pub type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Ordering discipline for a [`ThreadPool`]'s pending jobs. The default
+/// [`FifoQueue`] keeps first-in-first-out order.
+pub trait JobQueue: Default + Send + 'static {
+    fn push(&mut self, job: Job);
+    fn pop(&mut self) -> Option<Job>;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// First-in-first-out job queue.
+#[derive(Default)]
+pub struct FifoQueue(VecDeque<Job>);
+
+impl JobQueue for FifoQueue {
+    fn push(&mut self, job: Job) {
+        self.0.push_back(job);
+    }
+    fn pop(&mut self) -> Option<Job> {
+        self.0.pop_front()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
 
 static THREAD_POOL_NUM_THREADS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec(
@@ -54,42 +82,42 @@ static THREAD_POOL_QUEUE_SIZE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 /// since the workers are not rayon threads, nested `rayon::join()` calls fall
 /// through to the global rayon pool instead of the worker's pool, avoiding
 /// deadlocks from recursive work-stealing.
-pub struct ThreadPool {
+pub struct ThreadPool<Q: JobQueue = FifoQueue> {
     name: &'static str,
     /// Thread priority in [0; 99] range. Only used on unix for SCHED_RR policy.
     #[cfg(unix)]
     priority: u8,
     idle_timeout: Duration,
     thread_limit: usize,
-    state: Arc<ThreadPoolState>,
+    state: Arc<ThreadPoolState<Q>>,
 }
 
-impl std::fmt::Debug for ThreadPool {
+impl<Q: JobQueue> std::fmt::Debug for ThreadPool<Q> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThreadPool").field("name", &self.name).finish()
     }
 }
 
-struct ThreadPoolStateInner {
+struct ThreadPoolStateInner<Q: JobQueue> {
     name: &'static str,
-    queue: VecDeque<Job>,
+    queue: Q,
     total_threads: usize,
     idle_threads: usize,
     shutdown: bool,
 }
 
-impl ThreadPoolStateInner {
+impl<Q: JobQueue> ThreadPoolStateInner<Q> {
     fn new(name: &'static str) -> Self {
-        Self { name, queue: VecDeque::new(), total_threads: 0, idle_threads: 0, shutdown: false }
+        Self { name, queue: Q::default(), total_threads: 0, idle_threads: 0, shutdown: false }
     }
 
     fn enqueue(&mut self, job: Job) {
-        self.queue.push_back(job);
+        self.queue.push(job);
         self.update_queue_metrics();
     }
 
     fn dequeue(&mut self) -> Option<Job> {
-        let ret = self.queue.pop_front();
+        let ret = self.queue.pop();
         if ret.is_some() {
             self.update_queue_metrics();
         }
@@ -127,20 +155,20 @@ impl ThreadPoolStateInner {
     }
 }
 
-struct ThreadPoolState {
-    inner: Mutex<ThreadPoolStateInner>,
+struct ThreadPoolState<Q: JobQueue> {
+    inner: Mutex<ThreadPoolStateInner<Q>>,
     /// Signaled when new task is added to the queue or on shutdown.
     condvar: Condvar,
 }
 
-impl Drop for ThreadPool {
+impl<Q: JobQueue> Drop for ThreadPool<Q> {
     fn drop(&mut self) {
         self.state.inner.lock().shutdown = true;
         self.state.condvar.notify_all();
     }
 }
 
-impl ThreadPool {
+impl ThreadPool<FifoQueue> {
     /// Create a new thread pool. Panics if priority is out of [0; 99] range.
     pub fn new(name: &'static str, idle_timeout: Duration, limit: usize, priority: u8) -> Self {
         assert!(priority <= 99, "priority out of range");
@@ -156,7 +184,9 @@ impl ThreadPool {
             }),
         }
     }
+}
 
+impl<Q: JobQueue> ThreadPool<Q> {
     /// Spawn a new task to be run on the pool. It will re-use existing idle threads
     /// if possible, or spawn a new thread (up to the configured limit).
     /// If at the thread limit and no idle threads are available, the job will be
@@ -217,20 +247,20 @@ impl ThreadPool {
     }
 
     #[cfg(test)]
-    fn state(&self) -> &Arc<ThreadPoolState> {
+    fn state(&self) -> &Arc<ThreadPoolState<Q>> {
         &self.state
     }
 }
 
-impl AsyncComputationSpawner for ThreadPool {
+impl<Q: JobQueue> AsyncComputationSpawner for ThreadPool<Q> {
     fn spawn_boxed(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
         self.spawn_boxed(job)
     }
 }
 
-struct ThreadCountGuard(Arc<ThreadPoolState>);
+struct ThreadCountGuard<Q: JobQueue>(Arc<ThreadPoolState<Q>>);
 
-impl Drop for ThreadCountGuard {
+impl<Q: JobQueue> Drop for ThreadCountGuard<Q> {
     fn drop(&mut self) {
         self.0.inner.lock().dec_total_threads();
     }
@@ -239,7 +269,7 @@ impl Drop for ThreadCountGuard {
 /// Start a worker thread. It will then pick up jobs from the queue one at a time in
 /// a loop. The thread will terminate if it's idle for `idle_timeout` or when
 /// shutdown is triggered via `shutdown` flag.
-fn run_worker(state: Arc<ThreadPoolState>, idle_timeout: Duration) {
+fn run_worker<Q: JobQueue>(state: Arc<ThreadPoolState<Q>>, idle_timeout: Duration) {
     // `_thread_count_guard` must be declared before `state_guard` so that
     // the mutex lock is dropped first during unwinding (reverse declaration
     // order), avoiding deadlock when the guard acquires the lock in its Drop.
@@ -297,9 +327,9 @@ const PRIORITY_BACKGROUND_RUNTIME_TASKS: u8 = 10;
 
 /// Shared thread pool for contract compilation and pipelining.
 pub fn contract_compilation_pool() -> &'static Arc<ThreadPool> {
-    static POOL: std::sync::OnceLock<Arc<ThreadPool>> = std::sync::OnceLock::new();
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let thread_limit = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let thread_limit = available_parallelism().map_or(4, |n| n.get());
         Arc::new(ThreadPool::new(
             "contract_compilation",
             Duration::from_hours(1),
@@ -309,10 +339,66 @@ pub fn contract_compilation_pool() -> &'static Arc<ThreadPool> {
     })
 }
 
+/// Pool for bulk background contract compilation when compilation runs in a
+/// subprocess.
+///
+/// This must be separate from [`contract_compilation_pool`]. Daemon calls block
+/// their parent-side thread while waiting on IPC. If background calls occupied
+/// every thread in the shared pool, a critical compile queued there could not
+/// reach the daemon's priority-aware worker checkout.
+pub fn background_contract_compilation_pool() -> &'static Arc<ThreadPool> {
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let thread_limit = available_parallelism().map_or(4, |n| n.get());
+        Arc::new(ThreadPool::new(
+            "background_contract_compilation",
+            Duration::from_hours(1),
+            thread_limit,
+            PRIORITY_BACKGROUND_RUNTIME_TASKS,
+        ))
+    })
+}
+
+/// Coordinator pool for background compilation batches.
+///
+/// Coordinators submit work to [`background_contract_compilation_pool`] and
+/// block until the entire batch completes. They must not run in either that
+/// pool, which could deadlock, or [`contract_compilation_pool`], where they
+/// could starve critical pipelining compilation.
+pub fn background_contract_compilation_coordinator_pool() -> &'static Arc<ThreadPool> {
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let thread_limit = available_parallelism().map_or(4, |n| n.get());
+        Arc::new(ThreadPool::new(
+            "background_contract_compilation_coordinator",
+            Duration::from_secs(60),
+            thread_limit,
+            PRIORITY_BACKGROUND_RUNTIME_TASKS,
+        ))
+    })
+}
+
+/// Dedicated pool for best-effort compiled-contract cache warming.
+///
+/// Warming may block on compiler-daemon IPC. Keeping its single worker separate
+/// prevents it from serializing unrelated [`background_runtime_tasks`] while
+/// retaining the limit of one active warming compilation.
+pub fn contract_cache_warming_pool() -> &'static Arc<ThreadPool> {
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Arc::new(ThreadPool::new(
+            "contract_cache_warming",
+            Duration::from_secs(60),
+            1,
+            PRIORITY_BACKGROUND_RUNTIME_TASKS,
+        ))
+    })
+}
+
 /// Shared pool for low-priority, fire-and-forget contract-runtime maintenance.
 /// Runs at the low (realtime) priority.
 pub fn background_runtime_tasks() -> &'static Arc<ThreadPool> {
-    static POOL: std::sync::OnceLock<Arc<ThreadPool>> = std::sync::OnceLock::new();
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         Arc::new(ThreadPool::new(
             "background_runtime_tasks",
@@ -535,6 +621,44 @@ mod tests {
         let outcome1 = handle1.wait_executed();
         let outcome2 = handle2.wait_executed();
         assert_eq!(outcome1.thread_id, outcome2.thread_id);
+    }
+
+    /// Show the isolation property of different thread pools.
+    #[test]
+    fn blocked_pool_does_not_block_another_pool() {
+        let blocked_pool =
+            ThreadPool::new("test_blocked", DEFAULT_IDLE_TIMEOUT, 1, DEFAULT_PRIORITY);
+        let other_pool = ThreadPool::new("test_other", DEFAULT_IDLE_TIMEOUT, 1, DEFAULT_PRIORITY);
+
+        let (blocking_job, blocking_job_handle) = create_job();
+        blocked_pool.spawn_boxed(blocking_job);
+        blocking_job_handle.wait_scheduled();
+
+        let (done_sender, done_receiver) = mpsc::channel();
+        other_pool.spawn_boxed(Box::new(move || done_sender.send(()).unwrap()));
+        done_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("job was blocked by another pool");
+
+        blocking_job_handle.wait_executed();
+    }
+
+    #[test]
+    fn blocking_named_pools_are_separate_from_shared_pools() {
+        assert!(!Arc::ptr_eq(
+            background_contract_compilation_coordinator_pool(),
+            contract_compilation_pool(),
+        ));
+        assert!(!Arc::ptr_eq(
+            background_contract_compilation_coordinator_pool(),
+            background_contract_compilation_pool(),
+        ));
+        assert!(!Arc::ptr_eq(contract_cache_warming_pool(), background_runtime_tasks()));
+        assert_eq!(
+            background_contract_compilation_coordinator_pool().thread_limit,
+            available_parallelism().map_or(4, |n| n.get())
+        );
+        assert_eq!(contract_cache_warming_pool().thread_limit, 1);
     }
 
     #[test]

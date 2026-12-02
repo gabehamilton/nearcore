@@ -1,3 +1,4 @@
+use crate::key_util::ACCESS_KEY_PAGE_SIZE;
 use crate::{ChainError, SourceBlock, SourceChunk};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -8,11 +9,13 @@ use near_chain_configs::GenesisValidationMode;
 use near_client::ViewClientActor;
 use near_client_primitives::types::{
     GetBlock, GetBlockError, GetChunkError, GetExecutionOutcome, GetReceipt, GetShardChunk, Query,
+    QueryError,
 };
-use near_crypto::PublicKey;
+use near_crypto::PublicKeyHandle;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::Receipt;
 use near_primitives::sharding::ChunkHash;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{
     AccountId, BlockHeight, BlockId, BlockReference, Finality, TransactionOrReceiptId,
 };
@@ -65,7 +68,7 @@ impl crate::ChainAccess for ChainAccess {
                     }
                 },
                 Err(ChainError::Unknown) => {}
-                Err(ChainError::Other(e)) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
 
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -89,8 +92,8 @@ impl crate::ChainAccess for ChainAccess {
                 Err(ChainError::Unknown) => {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                Err(ChainError::Other(e)) => {
-                    return Err(e)
+                Err(e) => {
+                    return Err(anyhow::Error::from(e))
                         .with_context(|| format!("failed fetching next block after #{}", height));
                 }
             }
@@ -148,7 +151,14 @@ impl crate::ChainAccess for ChainAccess {
             if chunk.height_included() == height {
                 chunks.push(SourceChunk {
                     shard_id: chunk.shard_id(),
-                    transactions: chunk.to_transactions().to_vec(),
+                    // TODO(ecc): decide how to mirror ECCs. They have no signer to re-sign with, so they are
+                    // skipped for now.
+                    transactions: chunk
+                        .to_transactions()
+                        .iter()
+                        .filter_map(TransactionEnvelope::as_signed)
+                        .cloned()
+                        .collect(),
                     receipts: chunk.prev_outgoing_receipts().to_vec(),
                 })
             }
@@ -208,31 +218,43 @@ impl crate::ChainAccess for ChainAccess {
         &self,
         account_id: &AccountId,
         block_hash: &CryptoHash,
-    ) -> Result<Vec<PublicKey>, ChainError> {
+    ) -> Result<Vec<PublicKeyHandle>, ChainError> {
         let mut ret = Vec::new();
-        match self
-            .view_client
-            .send_async(Query {
-                block_reference: BlockReference::BlockId(BlockId::Hash(*block_hash)),
-                request: QueryRequest::ViewAccessKeyList { account_id: account_id.clone() },
-            })
-            .await
-            .unwrap()?
-            .kind
-        {
-            QueryResponseKind::AccessKeyList(l) => {
-                for k in l.keys {
-                    if k.access_key.permission == AccessKeyPermissionView::FullAccess {
-                        // TODO(post-quantum): Mirror does not support ML-DSA-65
-                        // hash-form entries; skip them silently.
-                        if let Some(pk) = k.public_key.full_pubkey() {
-                            ret.push(pk);
-                        }
-                    }
+        let mut after_key = None;
+        loop {
+            let response = match self
+                .view_client
+                .send_async(Query {
+                    block_reference: BlockReference::BlockId(BlockId::Hash(*block_hash)),
+                    request: QueryRequest::ViewAccessKeyList {
+                        account_id: account_id.clone(),
+                        after_key,
+                        limit: ACCESS_KEY_PAGE_SIZE,
+                    },
+                })
+                .await
+                .unwrap()
+            {
+                Ok(response) => response,
+                Err(
+                    QueryError::UnknownAccount { .. } | QueryError::UninitializedAccount { .. },
+                ) => {
+                    return Ok(ret);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let QueryResponseKind::AccessKeyList(l) = response.kind else {
+                unreachable!();
+            };
+            for k in l.keys {
+                if k.access_key.permission == AccessKeyPermissionView::FullAccess {
+                    ret.push(k.public_key);
                 }
             }
-            _ => unreachable!(),
-        };
-        Ok(ret)
+            match l.last_key {
+                Some(cursor) => after_key = Some(cursor),
+                None => return Ok(ret),
+            }
+        }
     }
 }

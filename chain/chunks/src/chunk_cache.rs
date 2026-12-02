@@ -25,10 +25,6 @@ use time::ext::InstantExt;
 //    will only include chunks in the block for which it has received the part it owns.
 //    Users of the data structure are responsible for adding chunk to this map at the right time.
 
-/// Default height horizon for chunk cache. A chunk is out of rear horizon if its
-/// height + DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON < largest_seen_height.
-pub const DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON: BlockHeightDelta = 128;
-
 /// A chunk is out of front horizon if its height > largest_seen_height + MAX_HEIGHTS_AHEAD
 const MAX_HEIGHTS_AHEAD: BlockHeightDelta = 5;
 
@@ -45,9 +41,9 @@ pub struct EncodedChunksCacheEntry {
     pub ready_for_inclusion: bool,
     /// Whether the header has been **fully** validated.
     /// Every entry added to the cache already has their header "partially" validated
-    /// by validate_chunk_header. When the previous block is accepted, they must be
+    /// by validate_chunk_header_preliminary. When the previous block is accepted, they must be
     /// validated again to make sure they are fully validated.
-    /// See comments in `validate_chunk_header` for more context on partial vs full validation
+    /// See comments in `validate_chunk_header_full` for more context on partial vs full validation
     pub header_fully_validated: bool,
 
     /// Timestamp of when this entry was created used for metrics below
@@ -322,7 +318,6 @@ impl EncodedChunksCache {
         entry.merge_in_partial_encoded_chunk(parts, receipts)
     }
 
-    /// Remove a chunk from the cache if it is outside of horizon
     pub fn remove_from_cache_if_outside_horizon(&mut self, chunk_hash: &ChunkHash) {
         if let Some(entry) = self.encoded_chunks.get(chunk_hash) {
             let height = entry.header.height_created();
@@ -369,9 +364,10 @@ impl EncodedChunksCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON, MAX_HEIGHTS_AHEAD};
+    use super::MAX_HEIGHTS_AHEAD;
     use crate::chunk_cache::EncodedChunksCache;
     use crate::shards_manager_actor::ChunkRequestInfo;
+    use near_chain_configs::default_chunks_cache_height_horizon;
     use near_crypto::KeyType;
     use near_primitives::hash::CryptoHash;
     use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderV2};
@@ -403,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_incomplete_chunks() {
-        let mut cache = EncodedChunksCache::new(DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON);
+        let mut cache = EncodedChunksCache::new(default_chunks_cache_height_horizon());
         let header0 = create_chunk_header(1, ShardId::new(0));
         let header1 = create_chunk_header(1, ShardId::new(1));
         cache.get_or_insert_from_header(&header0);
@@ -427,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_height_within_horizon_no_overflow() {
-        let horizon = DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON;
+        let horizon = default_chunks_cache_height_horizon();
         let mut cache = EncodedChunksCache::new(horizon);
 
         // Normal range: largest_seen_height well above the rear horizon.
@@ -460,7 +456,7 @@ mod tests {
 
     #[test]
     fn test_cache_removal() {
-        let mut cache = EncodedChunksCache::new(DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON);
+        let mut cache = EncodedChunksCache::new(default_chunks_cache_height_horizon());
         let header = create_chunk_header(1, ShardId::new(0));
         cache.merge_in_partial_encoded_chunk(
             &header,

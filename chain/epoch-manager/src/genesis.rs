@@ -15,7 +15,6 @@ use rand::{RngCore, SeedableRng};
 use rand_hc::Hc128Rng;
 use std::collections::HashMap;
 use std::iter;
-use std::sync::Arc;
 
 impl EpochManager {
     pub fn initialize_genesis_epoch_info(
@@ -28,10 +27,9 @@ impl EpochManager {
         // parent of genesis block that points to itself.
         // If we view it as block in epoch -1 and height -1, it naturally extends the
         // EpochId formula using T-2 for T=1, and height field is unused.
-        let block_info = Arc::new(BlockInfo::default());
         let mut store_update = self.store.store_update();
-        self.save_epoch_info(&mut store_update, &EpochId::default(), Arc::new(genesis_epoch_info))?;
-        self.save_block_info(&mut store_update, block_info)?;
+        store_update.set_epoch_info(&EpochId::default(), &genesis_epoch_info);
+        store_update.set_block_info(&BlockInfo::default());
         store_update.commit();
         Ok(())
     }
@@ -61,12 +59,11 @@ impl EpochManager {
             }
             Ok(genesis_epoch_info)
         } else {
-            let shard_layout = genesis_epoch_config.static_shard_layout().ok_or_else(|| {
-                EpochError::ShardingError(format!(
-                    "static shard layout expected for genesis. genesis_protocol_version={}",
-                    genesis_protocol_version
-                ))
-            })?;
+            // For post-prod-genesis chains (custom chains, localnet, nightly test
+            // configs) the authoritative shard layout is `genesis_shard_layout()`
+            // on the chain config - the pre-dynamic-resharding
+            // `static_shard_layout()` guard has been removed with the
+            // `DynamicResharding` feature cleanup.
             proposals_to_epoch_info(
                 &genesis_epoch_config,
                 [0; 32],
@@ -76,14 +73,14 @@ impl EpochManager {
                 validator_reward,
                 Balance::ZERO,
                 genesis_protocol_version,
-                shard_layout,
+                self.config.genesis_shard_layout(),
                 &AssignmentStrategy::Fresh,
                 None,
             )
         }
     }
 
-    /// This code is a simplified copy of `old_validator_selection::proposals_to_epoch_info`
+    /// This code is a simplified copy of the original validator selection.
     /// The epoch_info returned by this function is very specific to testnet and mainnet and should
     /// not be used for other scenarios.
     ///

@@ -4,6 +4,7 @@ use crate::setup::state::{NodeExecutionData, SpiceEndorsementDelayState};
 use near_async::messaging::CanSend as _;
 use near_async::test_loop::data::TestLoopData;
 use near_network::client::SpiceChunkEndorsementMessage;
+use near_network::recv_permit::RecvMessagePermit;
 use near_network::types::NetworkRequests;
 use near_network::types::NetworkResponses;
 use near_primitives::hash::CryptoHash;
@@ -56,8 +57,7 @@ fn install_endorsement_delay_handler(
     let delayed_endorsements: Arc<
         RwLock<VecDeque<(CryptoHash, AccountId, SpiceChunkEndorsement)>>,
     > = Default::default();
-    let peer_actor = data.get_mut(&node.peer_manager_sender.actor_handle());
-    peer_actor.register_override_handler(Box::new(move |request| -> HandlerResult {
+    node.register_override_handler(data, move |request| {
         let delay_height = delay.load(Ordering::Relaxed);
         match request {
             NetworkRequests::Block { ref block } => {
@@ -68,20 +68,20 @@ fn install_endorsement_delay_handler(
                     let Some(front) = delayed_endorsements.front() else {
                         break;
                     };
-                    let Some(&height) = block_heights.read().get(&front.0) else {
-                        // Endorsed block not observed on this handler yet; wait
-                        // until it arrives before deciding if the delay has
-                        // elapsed.
-                        break;
-                    };
-                    if height + delay_height >= block.header().height() {
+                    // A node endorses only blocks it processed, and it broadcasts each block it
+                    // processes, so an endorsed block this handler never saw was processed before
+                    // the handler was installed, and its delay has elapsed.
+                    let height = block_heights.read().get(&front.0).copied();
+                    if height.is_some_and(|height| height + delay_height >= block.header().height())
+                    {
                         break;
                     }
                     let (_, target, endorsement) = delayed_endorsements.pop_front().unwrap();
                     let Some(sender) = state.lock().senders.get(&target).cloned() else {
                         continue;
                     };
-                    sender.send(SpiceChunkEndorsementMessage(endorsement));
+                    sender
+                        .send(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
                 }
                 HandlerResult::Unhandled(request)
             }
@@ -101,5 +101,5 @@ fn install_endorsement_delay_handler(
             }
             _ => HandlerResult::Unhandled(request),
         }
-    }));
+    });
 }

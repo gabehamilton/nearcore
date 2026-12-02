@@ -3,25 +3,23 @@
 use futures::FutureExt;
 use near_async::futures::FutureSpawner;
 use near_async::time::Clock;
-use near_chain::types::{RuntimeAdapter, Tip};
+use near_chain::state_sync::derive_epoch_sync_hash;
+use near_chain::types::Tip;
 use near_chain_configs::{CloudArchivalWriterConfig, InterruptHandle};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::shard_layout::ShardUId;
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{BlockHeight, EpochId, ShardId};
 use near_store::adapter::StoreAdapter;
 use near_store::archive::cloud_storage::CloudStorage;
 use near_store::archive::cloud_storage::archive::CloudArchivingError;
+use near_store::archive::cloud_storage::metrics;
 use near_store::archive::cloud_storage::retrieve::CloudRetrievalError;
 use near_store::archive::cloud_storage::{BatchRange, compute_next_batch};
-use near_store::db::{
-    CLOUD_BLOCK_HEAD_KEY, CLOUD_MIN_HEAD_KEY, CLOUD_PREV_EPOCH_END_KEY, DBTransaction,
-    cloud_shard_head_key,
-};
 use near_store::{DBCol, FINAL_HEAD_KEY, Store};
-use std::io;
+use std::collections::HashSet;
 use std::sync::Arc;
 use time::Duration;
 
@@ -45,7 +43,7 @@ enum CloudArchivingOutcome {
     Recent { batch_end: BlockHeight },
     /// Archived a batch below the previous final head; more batches are
     /// immediately available.
-    Old { batch_end: BlockHeight, target_height: BlockHeight },
+    Old { batch_end: BlockHeight, target_height: BlockHeight, cloud_head_written: bool },
 }
 
 /// Error surfaced while initializing cloud archive or writer.
@@ -124,7 +122,46 @@ struct ResolvedInitState {
     block_head: Option<BlockHeight>,
     shard_heads: Vec<(ShardId, BlockHeight)>,
     min_height: BlockHeight,
-    prev_epoch_end: BlockHeight,
+    new_component_head: BlockHeight,
+}
+
+/// Information about a resharding the writer archives across.
+struct ReshardingInfo {
+    old_epoch_id: EpochId,
+    old_layout: ShardLayout,
+    /// The old epoch's last block; the new layout applies from the next block.
+    resharding_block_height: BlockHeight,
+    /// The first epoch with the new shard layout.
+    new_epoch_id: EpochId,
+    new_layout: ShardLayout,
+    /// Child shards' chunks at or below this height carry inverse state changes.
+    sync_point: BlockHeight,
+}
+
+/// Context about archiving one shard's batch.
+struct ShardBatchToArchive {
+    shard_uid: ShardUId,
+    layout: ShardLayout,
+    range: BatchRange,
+    sync_point: Option<BlockHeight>,
+    /// A removed parent shard's final batch, ending at the resharding block.
+    retired_parent: bool,
+}
+
+/// The block head height to advance to. `cloud_head_written` is false when
+/// another writer had already published the batch.
+struct BlockHeadUpdate {
+    head: BlockHeight,
+    cloud_head_written: bool,
+}
+
+/// A shard's head height to reflect in the gauge; `retired` drops the shard's
+/// series instead of setting it.
+struct ShardHeadUpdate {
+    shard_id: ShardId,
+    head: BlockHeight,
+    retired: bool,
+    cloud_head_written: bool,
 }
 
 /// Creates the cloud archival writer if it is configured.
@@ -133,15 +170,14 @@ pub fn create_cloud_archival_writer(
     future_spawner: Arc<dyn FutureSpawner>,
     writer_config: Option<CloudArchivalWriterConfig>,
     genesis_height: BlockHeight,
-    runtime_adapter: Arc<dyn RuntimeAdapter>,
     hot_store: Store,
     cloud_storage: Option<&Arc<CloudStorage>>,
     shard_tracker: ShardTracker,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
-) -> anyhow::Result<Option<CloudArchivalWriterHandle>> {
+) -> Option<CloudArchivalWriterHandle> {
     let Some(config) = writer_config else {
         tracing::debug!(target: "cloud_archival", "not creating the cloud archival writer because it is not configured");
-        return Ok(None);
+        return None;
     };
     let cloud_storage = cloud_storage
         .expect("Cloud archival writer is configured but cloud storage was not initialized.");
@@ -160,9 +196,8 @@ pub fn create_cloud_archival_writer(
     );
     let handle = writer.handle.clone();
     tracing::info!(target: "cloud_archival", "starting the cloud archival writer");
-    future_spawner
-        .spawn_boxed("cloud_archival_writer", writer.cloud_archival_loop(runtime_adapter).boxed());
-    Ok(Some(handle))
+    future_spawner.spawn_boxed("cloud_archival_writer", writer.cloud_archival_loop().boxed());
+    Some(handle)
 }
 
 impl CloudArchivalWriter {
@@ -188,11 +223,11 @@ impl CloudArchivalWriter {
         }
     }
 
-    async fn cloud_archival_loop(self, runtime_adapter: Arc<dyn RuntimeAdapter>) {
+    async fn cloud_archival_loop(self) {
         let mut initialized = false;
         while !self.handle.0.is_cancelled() {
             let sleep_duration = if !initialized {
-                match self.try_initialize(&runtime_adapter).await {
+                match self.try_initialize().await {
                     InitializationAttempt::Initialized => {
                         initialized = true;
                         Duration::ZERO
@@ -209,7 +244,12 @@ impl CloudArchivalWriter {
                 }
             } else {
                 match self.try_archive_data().await {
-                    Ok(CloudArchivingOutcome::Old { .. }) => Duration::ZERO,
+                    // The delay protects the head objects, so a batch that wrote
+                    // none needs none.
+                    Ok(CloudArchivingOutcome::Old { cloud_head_written: false, .. }) => {
+                        Duration::ZERO
+                    }
+                    Ok(CloudArchivingOutcome::Old { .. }) => self.config.catch_up_throttle,
                     _ => self.config.polling_interval,
                 }
             };
@@ -219,16 +259,8 @@ impl CloudArchivalWriter {
     }
 
     /// Checks if the node is ready, then initializes the cloud archive writer.
-    async fn try_initialize(
-        &self,
-        runtime_adapter: &Arc<dyn RuntimeAdapter>,
-    ) -> InitializationAttempt {
-        let hot_final_height = match self.get_hot_final_head_height() {
-            Ok(h) => h,
-            Err(error) => {
-                return InitializationAttempt::Error(error.into());
-            }
-        };
+    async fn try_initialize(&self) -> InitializationAttempt {
+        let hot_final_height = self.get_hot_final_head_height();
         if hot_final_height <= self.genesis_height {
             tracing::debug!(
                 target: "cloud_archival",
@@ -238,7 +270,7 @@ impl CloudArchivalWriter {
             );
             return InitializationAttempt::WaitingForGenesis;
         }
-        match self.initialize(runtime_adapter).await {
+        match self.initialize().await {
             Ok(()) => {
                 tracing::info!(target: "cloud_archival", "cloud archival initialized");
                 InitializationAttempt::Initialized
@@ -272,11 +304,12 @@ impl CloudArchivalWriter {
                     "recent batch was archived"
                 );
             }
-            CloudArchivingOutcome::Old { batch_end, target_height } => {
+            CloudArchivingOutcome::Old { batch_end, target_height, cloud_head_written } => {
                 tracing::trace!(
                     target: "cloud_archival",
                     batch_end,
                     target_height,
+                    cloud_head_written,
                     "older batch was archived - more archiving needed"
                 );
             }
@@ -287,9 +320,13 @@ impl CloudArchivalWriter {
     /// If the min cloud head lags the hot final head, archive the next height.
     /// Only archives components whose individual heads are behind.
     async fn try_archive_data_impl(&self) -> Result<CloudArchivingOutcome, CloudArchivingError> {
-        let min_head = self.get_local_min_head()?;
+        let min_head = self
+            .hot_store
+            .cloud_archival_store()
+            .writer_min_head()
+            .expect("the writer min head should exist in the hot store after initialize");
         let batch_range = self.next_batch_after(min_head);
-        let hot_final_height = self.get_hot_final_head_height()?;
+        let hot_final_height = self.get_hot_final_head_height();
         tracing::trace!(target: "cloud_archival", ?batch_range, hot_final_height, "try_archive");
 
         // The entire batch must be below hot_final_height: the last block in
@@ -299,7 +336,7 @@ impl CloudArchivalWriter {
             return Ok(CloudArchivingOutcome::Idle { cloud_head: min_head });
         }
 
-        self.archive_lagging_components(&batch_range).await?;
+        let cloud_head_written = self.archive_lagging_components(&batch_range).await?;
 
         let next_batch = self.next_batch_after(batch_range.end());
         let outcome = if next_batch.end() >= hot_final_height {
@@ -308,6 +345,7 @@ impl CloudArchivalWriter {
             CloudArchivingOutcome::Old {
                 batch_end: batch_range.end(),
                 target_height: hot_final_height - 1,
+                cloud_head_written,
             }
         };
         tracing::trace!(target: "cloud_archival", ?outcome, "ending");
@@ -322,48 +360,150 @@ impl CloudArchivalWriter {
     }
 
     /// Archives all lagging components for the given batch and advances local heads.
+    /// Returns whether any cloud head was rewritten.
     async fn archive_lagging_components(
         &self,
         batch_range: &BatchRange,
-    ) -> Result<(), CloudArchivingError> {
-        // TODO(cloud_archival): support resharding.
-        let prev_epoch_end = self.get_local_prev_epoch_end()?;
-        let epoch_id = self.epoch_manager.get_next_epoch_id(&prev_epoch_end)?;
-        let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
-        let tracked_shards =
-            self.shard_tracker.get_tracked_shards_for_non_validator_in_epoch(&epoch_id)?;
+    ) -> Result<bool, CloudArchivingError> {
+        let epoch_ending_block_hash = self.find_epoch_ending_in_batch(batch_range)?;
 
-        let block_advanced = if self.config.archive_block_data {
-            self.archive_block_batch_if_lagging(batch_range).await?
-        } else {
-            false
-        };
-        let advanced_shards = self
-            .archive_shard_batches_if_lagging(batch_range, &shard_layout, &tracked_shards)
-            .await?;
-        let new_prev_epoch_end = self.find_epoch_ending_in_batch(batch_range)?;
+        // Before any head write, so a block head never advertises an epoch with no
+        // epoch data.
         if self.config.archive_block_data {
-            if let Some(last_block_hash) = new_prev_epoch_end {
-                self.archive_ending_epoch_data(last_block_hash).await?;
+            if let Some(prev_epoch_end) = epoch_ending_block_hash {
+                self.archive_next_epoch_data(prev_epoch_end).await?;
             }
         }
+
+        let block_update = if self.config.archive_block_data {
+            self.archive_block_batch_if_lagging(batch_range).await?
+        } else {
+            None
+        };
+        let shards_update =
+            self.archive_shard_batches_if_lagging(batch_range, epoch_ending_block_hash).await?;
+        let cloud_head_written = block_update.as_ref().is_some_and(|u| u.cloud_head_written)
+            || shards_update.iter().any(|shard| shard.cloud_head_written);
         self.advance_local_heads(
             batch_range.end(),
-            block_advanced,
-            &advanced_shards,
-            new_prev_epoch_end,
-        )?;
-        Ok(())
+            block_update.as_ref(),
+            &shards_update,
+            epoch_ending_block_hash,
+        );
+        Ok(cloud_head_written)
     }
 
-    /// Uploads epoch data for the epoch whose last block is `last_block_hash`.
-    async fn archive_ending_epoch_data(
+    /// Whether the batch's end lands in a resharding epoch.
+    fn batch_ends_in_resharding_epoch(
         &self,
-        last_block_hash: CryptoHash,
+        batch_range: &BatchRange,
+        prev_epoch_end: &CryptoHash,
+        epoch_ending_block_hash: Option<CryptoHash>,
+    ) -> Result<bool, CloudArchivingError> {
+        let Some(epoch_ending) = epoch_ending_block_hash else {
+            // The batch sits within one epoch; it reshards iff that epoch's layout
+            // differs from the previous epoch's.
+            let batch_epoch_id = self.epoch_manager.get_next_epoch_id(prev_epoch_end)?;
+            let prev_epoch_id = self.epoch_manager.get_epoch_id(prev_epoch_end)?;
+            let cur_layout = self.epoch_manager.get_shard_layout(&batch_epoch_id)?;
+            let prev_layout = self.epoch_manager.get_shard_layout(&prev_epoch_id)?;
+            return Ok(cur_layout != prev_layout);
+        };
+        if !self.epoch_manager.is_resharding_boundary(&epoch_ending)? {
+            return Ok(false);
+        }
+        // A boundary at the batch's last block leaves the whole batch in the old
+        // epoch.
+        let resharding_block = self.epoch_manager.get_block_info(&epoch_ending)?.height();
+        Ok(resharding_block < batch_range.end())
+    }
+
+    /// Information about the resharding the batch ends in, or `None` when the
+    /// batch ends in no resharding epoch.
+    fn resharding_info(
+        &self,
+        batch_range: &BatchRange,
+        // Last block of the epoch before `batch_range.start()`.
+        prev_epoch_end: &CryptoHash,
+        // Last block of the epoch ending in the batch, set only when the batch
+        // overlaps two epochs.
+        epoch_ending_block_hash: Option<CryptoHash>,
+    ) -> Result<Option<ReshardingInfo>, CloudArchivingError> {
+        if !self.batch_ends_in_resharding_epoch(
+            batch_range,
+            prev_epoch_end,
+            epoch_ending_block_hash,
+        )? {
+            return Ok(None);
+        }
+        let batch_start_epoch_id = self.epoch_manager.get_next_epoch_id(prev_epoch_end)?;
+        let (old_epoch_id, old_epoch_end, resharding_block_height, new_epoch_id) =
+            if let Some(epoch_ending) = epoch_ending_block_hash {
+                let resharding_block_height =
+                    self.epoch_manager.get_block_info(&epoch_ending)?.height();
+                let new_epoch_id =
+                    self.epoch_manager.get_epoch_id_from_prev_block(&epoch_ending)?;
+                (batch_start_epoch_id, epoch_ending, resharding_block_height, new_epoch_id)
+            } else {
+                let prev_epoch_id = self.epoch_manager.get_epoch_id(prev_epoch_end)?;
+                // In a fully-inside batch, prev_epoch_end is the old epoch's last block.
+                let resharding_block_height =
+                    self.epoch_manager.get_block_info(prev_epoch_end)?.height();
+                (prev_epoch_id, *prev_epoch_end, resharding_block_height, batch_start_epoch_id)
+            };
+        let new_layout = self.epoch_manager.get_shard_layout(&new_epoch_id)?;
+        let old_layout = self.epoch_manager.get_shard_layout(&old_epoch_id)?;
+        // A carried-over shard keeps its ShardUId across the boundary only when
+        // the layout version is stable; a version change needs re-checking.
+        if new_layout.version() != old_layout.version() {
+            return Err(CloudArchivingError::ReshardingLayoutVersionChanged {
+                old: old_layout.version(),
+                new: new_layout.version(),
+            });
+        }
+        let sync_point = self.resharding_sync_point(&new_epoch_id, &old_epoch_end)?;
+        let info = ReshardingInfo {
+            old_epoch_id,
+            old_layout,
+            resharding_block_height,
+            new_epoch_id,
+            new_layout,
+            sync_point,
+        };
+        Ok(Some(info))
+    }
+
+    /// The top of the resharding gap, the run of blocks where a new child shard has no
+    /// snapshot of its own and the reader rebuilds it by walking inverse changes back from
+    /// the epoch's snapshot.
+    fn resharding_sync_point(
+        &self,
+        resharding_epoch_id: &EpochId,
+        old_epoch_end: &CryptoHash,
+    ) -> Result<BlockHeight, near_chain_primitives::Error> {
+        let chain_store = self.hot_store.chain_store();
+        let sync_hash = match chain_store.get_current_epoch_sync_hash(resharding_epoch_id) {
+            Some(sync_hash) => Some(sync_hash),
+            // A store that took the epoch's headers out of order never recorded the row,
+            // and every writer has to land on one ceiling whatever its store's history.
+            None => derive_epoch_sync_hash(&chain_store, old_epoch_end)?,
+        };
+        let Some(sync_hash) = sync_hash else {
+            return Ok(BlockHeight::MAX);
+        };
+        chain_store.get_block_height(&sync_hash)
+    }
+
+    /// Uploads epoch data for the epoch that starts right after `prev_epoch_end`.
+    async fn archive_next_epoch_data(
+        &self,
+        prev_epoch_end: CryptoHash,
     ) -> Result<(), CloudArchivingError> {
-        let epoch_id = self.epoch_manager.get_epoch_id(&last_block_hash)?;
+        // TODO(cloud_archival): consider dropping the shard layout argument once `EpochInfo`
+        // carries it.
+        let epoch_id = self.epoch_manager.get_epoch_id_from_prev_block(&prev_epoch_end)?;
         let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
-        self.cloud_storage.archive_epoch_data(&self.hot_store, &shard_layout, epoch_id).await
+        self.cloud_storage.archive_epoch_data(&self.hot_store, &shard_layout, &prev_epoch_end).await
     }
 
     /// Returns the hash of the last block of the (at most one) epoch ending
@@ -373,6 +513,7 @@ impl CloudArchivalWriter {
         batch_range: &BatchRange,
     ) -> Result<Option<CryptoHash>, near_chain_primitives::Error> {
         let chain_store = self.hot_store.chain_store();
+        let mut epoch_ending = None;
         for height in batch_range.start()..=batch_range.end() {
             let block_hash = match chain_store.get_block_hash_by_height(height) {
                 Ok(hash) => hash,
@@ -380,47 +521,54 @@ impl CloudArchivalWriter {
                 Err(other) => return Err(other),
             };
             if self.epoch_manager.is_next_block_epoch_start(&block_hash)? {
-                return Ok(Some(block_hash));
+                assert!(
+                    epoch_ending.is_none(),
+                    "batch_size < epoch_length guarantees at most one epoch boundary per batch"
+                );
+                epoch_ending = Some(block_hash);
             }
         }
-        Ok(None)
+        Ok(epoch_ending)
     }
 
     /// Archives the block batch if the local block head is behind `batch_range.end()`.
-    /// Returns true if the block head was advanced.
+    /// Returns the head update, absent when the local head already covers the batch.
     async fn archive_block_batch_if_lagging(
         &self,
         batch_range: &BatchRange,
-    ) -> Result<bool, CloudArchivingError> {
-        if let Some(head) = self.get_local_block_head()? {
+    ) -> Result<Option<BlockHeadUpdate>, CloudArchivingError> {
+        if let Some(head) = self.hot_store.cloud_archival_store().writer_block_head() {
             if head >= batch_range.end() {
-                return Ok(false);
+                return Ok(None);
             }
         }
         // TODO(cloud_archival): Race condition between this check and the upload below.
         // Will be replaced with ifGenerationMatch:0 atomic uploads + hash metadata verification.
         let ext_head = self.cloud_storage.retrieve_cloud_block_head_if_exists().await?;
-        if ext_head.is_some_and(|h| h >= batch_range.end()) {
-            return Ok(false);
+        let mut cloud_head_written = false;
+        if ext_head.is_none_or(|h| h < batch_range.end()) {
+            self.cloud_storage.archive_block_batch(&self.hot_store, batch_range).await?;
+            self.cloud_storage.update_cloud_block_head(batch_range.end()).await?;
+            cloud_head_written = true;
         }
-        self.cloud_storage.archive_block_batch(&self.hot_store, batch_range).await?;
-        self.cloud_storage.update_cloud_block_head(batch_range.end()).await?;
-        Ok(true)
+        let update = BlockHeadUpdate { head: batch_range.end(), cloud_head_written };
+        Ok(Some(update))
     }
 
     /// Archives shard batches for tracked shards whose local head is behind
-    /// `batch_range.end()`. Returns the shard IDs that were advanced.
+    /// `batch_range.end()`. Returns the shards that advanced.
     async fn archive_shard_batches_if_lagging(
         &self,
         batch_range: &BatchRange,
-        shard_layout: &ShardLayout,
-        tracked_shards: &[ShardUId],
-    ) -> Result<Vec<ShardId>, CloudArchivingError> {
+        epoch_ending_block_hash: Option<CryptoHash>,
+    ) -> Result<Vec<ShardHeadUpdate>, CloudArchivingError> {
+        let shard_batches = self.shard_batches_to_archive(batch_range, epoch_ending_block_hash)?;
         let mut advanced_shards = Vec::new();
-        for shard_uid in tracked_shards {
-            let shard_id = shard_uid.shard_id();
-            let lagging = match self.get_local_shard_head(shard_id)? {
-                Some(head) => head < batch_range.end(),
+        for shard_batch in shard_batches {
+            let shard_id = shard_batch.shard_uid.shard_id();
+            let batch_end = shard_batch.range.end();
+            let lagging = match self.hot_store.cloud_archival_store().writer_shard_head(shard_id) {
+                Some(head) => head < batch_end,
                 None => true,
             };
             if !lagging {
@@ -429,30 +577,135 @@ impl CloudArchivalWriter {
             // TODO(cloud_archival): Race condition between this check and the upload below.
             // Will be replaced with ifGenerationMatch:0 atomic uploads + hash metadata verification.
             let ext_head = self.cloud_storage.retrieve_cloud_shard_head_if_exists(shard_id).await?;
-            if ext_head.is_some_and(|h| h >= batch_range.end()) {
-                continue;
+            let mut cloud_head_written = false;
+            if ext_head.is_none_or(|h| h < batch_end) {
+                self.cloud_storage
+                    .archive_shard_batch(
+                        &self.hot_store,
+                        &shard_batch.layout,
+                        &shard_batch.range,
+                        shard_batch.shard_uid,
+                        shard_batch.sync_point,
+                    )
+                    .await?;
+                self.cloud_storage.update_cloud_shard_head(shard_id, batch_end).await?;
+                cloud_head_written = true;
             }
-            self.cloud_storage
-                .archive_shard_batch(&self.hot_store, shard_layout, batch_range, *shard_uid)
-                .await?;
-            self.cloud_storage.update_cloud_shard_head(shard_id, batch_range.end()).await?;
-            advanced_shards.push(shard_id);
+            advanced_shards.push(ShardHeadUpdate {
+                shard_id,
+                head: batch_end,
+                retired: shard_batch.retired_parent,
+                cloud_head_written,
+            });
         }
         Ok(advanced_shards)
     }
 
-    /// Initializes the cloud archive writer: validates bucket config and
-    /// reconciles cloud heads with local state. Missing components start at the
-    /// previous epoch's end so the first uploaded `EpochData` reflects a
-    /// fully-archived epoch; existing ones are clamped to `hot_final_height - 1`.
-    // TODO(cloud_archival) Cover this logic with tests.
-    async fn initialize(
+    /// The shards to archive for the batch together with accompanying information.
+    fn shard_batches_to_archive(
         &self,
-        runtime_adapter: &Arc<dyn RuntimeAdapter>,
-    ) -> Result<(), CloudArchivalInitializationError> {
+        batch_range: &BatchRange,
+        epoch_ending_block_hash: Option<CryptoHash>,
+    ) -> Result<Vec<ShardBatchToArchive>, CloudArchivingError> {
+        // The last archived epoch's end sits below `batch_range.start()`.
+        let prev_epoch_end = self
+            .hot_store
+            .cloud_archival_store()
+            .writer_prev_epoch_end()
+            .expect("the writer prev epoch end should exist after initialize");
+        let batch_start_epoch_id = self.epoch_manager.get_next_epoch_id(&prev_epoch_end)?;
+        let resharding =
+            self.resharding_info(batch_range, &prev_epoch_end, epoch_ending_block_hash)?;
+
+        // The epoch whose tracked shards to archive: the new epoch on a resharding,
+        // else the batch's start epoch, whose layout carries unchanged across the
+        // batch.
+        let batch_end_epoch_id =
+            resharding.as_ref().map_or(batch_start_epoch_id, |r| r.new_epoch_id);
+        let tracked_shards = self
+            .shard_tracker
+            .get_tracked_shards_for_non_validator_in_epoch(&batch_end_epoch_id)?;
+
+        let Some(resharding) = resharding else {
+            let layout = self.epoch_manager.get_shard_layout(&batch_end_epoch_id)?;
+            return Ok(tracked_shards
+                .into_iter()
+                .map(|shard_uid| ShardBatchToArchive {
+                    shard_uid,
+                    layout: layout.clone(),
+                    range: *batch_range,
+                    sync_point: None,
+                    retired_parent: false,
+                })
+                .collect());
+        };
+
+        let old_tracked_shards: HashSet<ShardUId> = self
+            .shard_tracker
+            .get_tracked_shards_for_non_validator_in_epoch(&resharding.old_epoch_id)?
+            .into_iter()
+            .collect();
+
+        // A child opens above the resharding block, and the retired parent below carries its
+        // own row at that block. That pairing is what lets the reader build a child's
+        // `ChunkExtra` at the split: every field but the state root and the congestion info
+        // comes from the parent's row there. Moving either boundary takes that input away.
+        let child_shard_batch_start =
+            (resharding.resharding_block_height + 1).max(batch_range.start());
+        let mut shard_batches = Vec::new();
+        for &shard_uid in &tracked_shards {
+            if old_tracked_shards.contains(&shard_uid) {
+                // Carried over: spans the whole batch. A non-split shard maps
+                // accounts identically in both layouts, so the new layout is safe.
+                shard_batches.push(ShardBatchToArchive {
+                    shard_uid,
+                    layout: resharding.new_layout.clone(),
+                    range: *batch_range,
+                    sync_point: None,
+                    retired_parent: false,
+                });
+            } else {
+                // A new child shard carries inverse changes for the reader's
+                // backward walk.
+                shard_batches.push(ShardBatchToArchive {
+                    shard_uid,
+                    layout: resharding.new_layout.clone(),
+                    range: BatchRange::new(child_shard_batch_start, batch_range.end()),
+                    sync_point: Some(resharding.sync_point),
+                    retired_parent: false,
+                });
+            }
+        }
+        // The removed parents are present only when the batch straddles the
+        // boundary; each ends at the old epoch's last block, which is the resharding block
+        // whose row the reader reads for its children.
+        if epoch_ending_block_hash.is_some() {
+            let new_tracked_shards: HashSet<ShardUId> = tracked_shards.iter().copied().collect();
+            for shard_uid in old_tracked_shards {
+                if new_tracked_shards.contains(&shard_uid) {
+                    continue;
+                }
+                shard_batches.push(ShardBatchToArchive {
+                    shard_uid,
+                    layout: resharding.old_layout.clone(),
+                    range: BatchRange::new(batch_range.start(), resharding.resharding_block_height),
+                    sync_point: None,
+                    retired_parent: true,
+                });
+            }
+        }
+        Ok(shard_batches)
+    }
+
+    /// Initializes the cloud archive writer: validates bucket config, reconciles
+    /// cloud heads with local state, and publishes epoch data for the epoch it
+    /// starts in. Missing components start at the previous epoch's end; existing
+    /// ones are clamped to `hot_final_height - 1`.
+    // TODO(cloud_archival) Cover this logic with tests.
+    async fn initialize(&self) -> Result<(), CloudArchivalInitializationError> {
         self.cloud_storage.ensure_bucket_config().await?;
         self.check_batch_size_below_epoch_length()?;
-        let hot_final_height = self.get_hot_final_head_height()?;
+        let hot_final_height = self.get_hot_final_head_height();
         // TODO(cloud_archival): support resharding
         let tracked_shard_ids = self.get_tracked_shard_ids(hot_final_height)?;
 
@@ -462,9 +715,20 @@ impl CloudArchivalWriter {
         let init_state =
             self.resolve_init_state(hot_final_height, block_head_ext, &shard_heads_ext)?;
 
-        self.ensure_min_cloud_head_available_for_archiving(runtime_adapter, init_state.min_height)?;
-        self.log_initialization_status(block_head_ext, &shard_heads_ext, init_state.prev_epoch_end);
-        self.set_local_heads(&init_state)?;
+        let prev_epoch_end =
+            self.ensure_min_cloud_head_available_for_archiving(init_state.min_height)?;
+        self.log_initialization_status(
+            block_head_ext,
+            &shard_heads_ext,
+            init_state.new_component_head,
+        );
+        self.set_local_heads(&init_state, prev_epoch_end);
+
+        // Publishing otherwise happens at the previous epoch's last block. We upload
+        // idempotently on node start in case it didn't happen, e.g. fresh bucket.
+        if self.config.archive_block_data {
+            self.archive_next_epoch_data(prev_epoch_end).await?;
+        }
 
         Ok(())
     }
@@ -496,14 +760,14 @@ impl CloudArchivalWriter {
         &self,
         block_head_ext: Option<BlockHeight>,
         shard_heads_ext: &[(ShardId, Option<BlockHeight>)],
-        prev_epoch_end: BlockHeight,
+        new_component_head: BlockHeight,
     ) {
         let log = |component: &str, head: Option<BlockHeight>| match head {
             Some(head) => {
                 tracing::info!(target: "cloud_archival", component, head, "resuming from external head")
             }
             None => {
-                tracing::info!(target: "cloud_archival", component, start = prev_epoch_end, "no external head, starting from previous epoch end")
+                tracing::info!(target: "cloud_archival", component, head = new_component_head, "no external head, starting from previous epoch end")
             }
         };
         if self.config.archive_block_data {
@@ -534,7 +798,7 @@ impl CloudArchivalWriter {
         let max_archivable_height = hot_final_height - 1;
         // Default for missing components: the previous epoch's last block, so
         // the writer archives the current epoch from its first block.
-        let prev_epoch_end = self.prev_epoch_end_height(hot_final_height)?;
+        let new_component_head = self.prev_epoch_end_height(hot_final_height)?;
 
         let mut min_height_local: Option<BlockHeight> = None;
         let mut update_min = |height: BlockHeight| {
@@ -544,7 +808,7 @@ impl CloudArchivalWriter {
         // Clamp to max_archivable_height so the writer never fast-forwards
         // past its own chain state when another writer is ahead.
         let block_head_local = if self.config.archive_block_data {
-            let height = block_head_ext.unwrap_or(prev_epoch_end).min(max_archivable_height);
+            let height = block_head_ext.unwrap_or(new_component_head).min(max_archivable_height);
             update_min(height);
             Some(height)
         } else {
@@ -553,7 +817,7 @@ impl CloudArchivalWriter {
         let shard_heads_local: Vec<(ShardId, BlockHeight)> = shard_heads_ext
             .iter()
             .map(|&(shard_id, ext_head)| {
-                let height = ext_head.unwrap_or(prev_epoch_end).min(max_archivable_height);
+                let height = ext_head.unwrap_or(new_component_head).min(max_archivable_height);
                 update_min(height);
                 (shard_id, height)
             })
@@ -565,7 +829,7 @@ impl CloudArchivalWriter {
             block_head: block_head_local,
             shard_heads: shard_heads_local,
             min_height: min_height_local,
-            prev_epoch_end,
+            new_component_head,
         })
     }
 
@@ -620,7 +884,7 @@ impl CloudArchivalWriter {
     /// `shard_layout` once from the batch's start). `batch_size == epoch_length`
     /// would satisfy this, but we keep a strict `<` as a defensive margin.
     fn check_batch_size_below_epoch_length(&self) -> Result<(), CloudArchivalInitializationError> {
-        let height = self.get_hot_final_head_height()?;
+        let height = self.get_hot_final_head_height();
         let block_hash = self.hot_store.chain_store().get_block_hash_by_height(height)?;
         let epoch_id = self
             .epoch_manager
@@ -641,16 +905,12 @@ impl CloudArchivalWriter {
         Ok(())
     }
 
-    /// Ensures the cloud min head has not been garbage collected.
-    /// We check against `gc_stop_height` (not just `gc_tail`) because the
-    /// writer needs data from the entire epoch containing `min_head` -
-    /// `gc_stop_height` is the earliest height whose epoch data is guaranteed
-    /// to be retained.
+    /// Returns the last block of the epoch before `min_head`'s epoch, after checking
+    /// that gc has not deleted it.
     fn ensure_min_cloud_head_available_for_archiving(
         &self,
-        runtime_adapter: &Arc<dyn RuntimeAdapter>,
         min_head: BlockHeight,
-    ) -> Result<(), CloudArchivalInitializationError> {
+    ) -> Result<CryptoHash, CloudArchivalInitializationError> {
         let gc_tail = self.hot_store.chain_store().tail();
         if min_head < gc_tail {
             return Err(CloudArchivalInitializationError::CloudHeadTooOld {
@@ -659,86 +919,78 @@ impl CloudArchivalWriter {
                 gc_tail,
             });
         }
-        let hot_final_height = self.get_hot_final_head_height()?;
-        assert!(min_head < hot_final_height, "guaranteed by resolve_init_state");
-        let block_hash = self.hot_store.chain_store().get_block_hash_by_height(min_head)?;
-        let gc_stop_height = runtime_adapter.get_gc_stop_height(&block_hash);
-        // gc_stop_height at or below genesis means GC hasn't started yet.
-        if gc_tail > gc_stop_height && gc_stop_height > self.genesis_height {
+        let prev_epoch_end = self.compute_initial_prev_epoch_end(min_head)?;
+        let prev_epoch_end_height =
+            self.hot_store.chain_store().get_block_header(&prev_epoch_end)?.height();
+        if prev_epoch_end_height < gc_tail {
             return Err(CloudArchivalInitializationError::CloudHeadTooOld {
                 min_head,
-                gc_stop_height: Some(gc_stop_height),
+                gc_stop_height: Some(prev_epoch_end_height),
                 gc_tail,
             });
         }
-        Ok(())
+        Ok(prev_epoch_end)
     }
 
     /// Reads the hot final head height; falls back to `genesis_height` if unset.
-    fn get_hot_final_head_height(&self) -> io::Result<BlockHeight> {
+    fn get_hot_final_head_height(&self) -> BlockHeight {
         let hot_final_head = self.hot_store.get_ser::<Tip>(DBCol::BlockMisc, FINAL_HEAD_KEY);
         let hot_final_head_height = hot_final_head.map_or(self.genesis_height, |tip| tip.height);
-        Ok(hot_final_head_height)
-    }
-
-    /// Returns the writer's stored min head: the highest height up to which
-    /// all components are known archived (by us or another writer).
-    fn get_local_min_head(&self) -> io::Result<BlockHeight> {
-        Ok(self
-            .hot_store
-            .get_ser::<BlockHeight>(DBCol::BlockMisc, CLOUD_MIN_HEAD_KEY)
-            .expect("CLOUD_MIN_HEAD should exist in hot store after initialize"))
-    }
-
-    /// Returns the hash of the last block of the latest fully-archived epoch.
-    fn get_local_prev_epoch_end(&self) -> io::Result<CryptoHash> {
-        Ok(self
-            .hot_store
-            .get_ser::<CryptoHash>(DBCol::BlockMisc, CLOUD_PREV_EPOCH_END_KEY)
-            .expect("CLOUD_PREV_EPOCH_END should exist after initialize"))
-    }
-
-    /// Returns the locally stored cloud block head height, if any.
-    fn get_local_block_head(&self) -> io::Result<Option<BlockHeight>> {
-        Ok(self.hot_store.get_ser::<BlockHeight>(DBCol::BlockMisc, CLOUD_BLOCK_HEAD_KEY))
-    }
-
-    /// Returns the locally stored cloud shard head height, if any.
-    fn get_local_shard_head(&self, shard_id: ShardId) -> io::Result<Option<BlockHeight>> {
-        let key = cloud_shard_head_key(shard_id);
-        Ok(self.hot_store.get_ser::<BlockHeight>(DBCol::BlockMisc, &key))
+        hot_final_head_height
     }
 
     /// Sets local heads during initialization, each to its own resolved height.
     /// Block and shard heads are stored as `BlockHeight` (always <=
     /// `hot_final_height - 1`, clamped during `resolve_init_state`).
-    /// `CLOUD_PREV_EPOCH_END` is derived from `min_height`.
-    fn set_local_heads(
-        &self,
-        init_state: &ResolvedInitState,
-    ) -> Result<(), CloudArchivalInitializationError> {
+    fn set_local_heads(&self, init_state: &ResolvedInitState, prev_epoch_end: CryptoHash) {
         let &ResolvedInitState { block_head, ref shard_heads, min_height, .. } = init_state;
-        let mut transaction = DBTransaction::new();
+        let mut store_update = self.hot_store.cloud_archival_store().store_update();
 
         if let Some(block_head) = block_head {
-            let height_bytes = borsh::to_vec(&block_head).unwrap();
-            transaction.set(DBCol::BlockMisc, CLOUD_BLOCK_HEAD_KEY.to_vec(), height_bytes);
+            store_update.set_writer_block_head(block_head);
         }
-
         for &(shard_id, height) in shard_heads {
-            let height_bytes = borsh::to_vec(&height).unwrap();
-            transaction.set(DBCol::BlockMisc, cloud_shard_head_key(shard_id), height_bytes);
+            store_update.set_writer_shard_head(shard_id, height);
         }
+        store_update.set_writer_min_head(min_height);
+        store_update.set_writer_prev_epoch_end(prev_epoch_end);
+        store_update.commit();
+        // No shard retires during initialization.
+        let head_updates: Vec<ShardHeadUpdate> = shard_heads
+            .iter()
+            .map(|&(shard_id, head)| ShardHeadUpdate {
+                shard_id,
+                head,
+                retired: false,
+                cloud_head_written: false,
+            })
+            .collect();
+        Self::report_head_heights(block_head, &head_updates, min_height);
+    }
 
-        let min_head_bytes = borsh::to_vec(&min_height).unwrap();
-        transaction.set(DBCol::BlockMisc, CLOUD_MIN_HEAD_KEY.to_vec(), min_head_bytes);
-
-        let prev_epoch_end = self.compute_initial_prev_epoch_end(min_height)?;
-        let prev_epoch_end_bytes = borsh::to_vec(&prev_epoch_end).unwrap();
-        transaction.set(DBCol::BlockMisc, CLOUD_PREV_EPOCH_END_KEY.to_vec(), prev_epoch_end_bytes);
-
-        self.hot_store.database().write(transaction);
-        Ok(())
+    /// Reports archived head-height gauges; a retired parent's series is dropped.
+    fn report_head_heights(
+        block_head: Option<BlockHeight>,
+        head_updates: &[ShardHeadUpdate],
+        min_height: BlockHeight,
+    ) {
+        if let Some(block_head) = block_head {
+            metrics::CLOUD_ARCHIVAL_HEAD_HEIGHT
+                .with_label_values(&["block"])
+                .set(block_head as i64);
+        }
+        for update in head_updates {
+            let component = update.shard_id.to_string();
+            if update.retired {
+                let _ =
+                    metrics::CLOUD_ARCHIVAL_HEAD_HEIGHT.remove_label_values(&[component.as_str()]);
+            } else {
+                metrics::CLOUD_ARCHIVAL_HEAD_HEIGHT
+                    .with_label_values(&[component.as_str()])
+                    .set(update.head as i64);
+            }
+        }
+        metrics::CLOUD_ARCHIVAL_HEAD_HEIGHT.with_label_values(&["min"]).set(min_height as i64);
     }
 
     fn compute_initial_prev_epoch_end(
@@ -770,32 +1022,29 @@ impl CloudArchivalWriter {
     }
 
     /// Advances local heads after archiving at `height`. Only updates heads for
-    /// components that were actually behind. Always advances CLOUD_MIN_HEAD.
-    /// Atomically advances `CLOUD_PREV_EPOCH_END` when an epoch ended in the batch.
+    /// components that were actually behind. Always advances the min head. An
+    /// individual shard head may end below `height` when it is a parent shard
+    /// ending at the resharding boundary.
+    /// Atomically advances the prev epoch end when an epoch ended in the batch.
     fn advance_local_heads(
         &self,
         height: BlockHeight,
-        block_advanced: bool,
-        advanced_shard_ids: &[ShardId],
+        block_update: Option<&BlockHeadUpdate>,
+        shards_update: &[ShardHeadUpdate],
         new_prev_epoch_end: Option<CryptoHash>,
-    ) -> Result<(), near_chain_primitives::Error> {
-        let height_bytes = borsh::to_vec(&height).unwrap();
-        let mut transaction = DBTransaction::new();
-        if block_advanced {
-            transaction.set(DBCol::BlockMisc, CLOUD_BLOCK_HEAD_KEY.to_vec(), height_bytes.clone());
+    ) {
+        let mut store_update = self.hot_store.cloud_archival_store().store_update();
+        if let Some(block_update) = block_update {
+            store_update.set_writer_block_head(block_update.head);
         }
-        for &shard_id in advanced_shard_ids {
-            transaction.set(DBCol::BlockMisc, cloud_shard_head_key(shard_id), height_bytes.clone());
+        for advanced in shards_update {
+            store_update.set_writer_shard_head(advanced.shard_id, advanced.head);
         }
-        transaction.set(DBCol::BlockMisc, CLOUD_MIN_HEAD_KEY.to_vec(), height_bytes);
+        store_update.set_writer_min_head(height);
         if let Some(new_prev_epoch_end) = new_prev_epoch_end {
-            transaction.set(
-                DBCol::BlockMisc,
-                CLOUD_PREV_EPOCH_END_KEY.to_vec(),
-                borsh::to_vec(&new_prev_epoch_end).unwrap(),
-            );
+            store_update.set_writer_prev_epoch_end(new_prev_epoch_end);
         }
-        self.hot_store.database().write(transaction);
-        Ok(())
+        store_update.commit();
+        Self::report_head_heights(block_update.map(|u| u.head), shards_update, height);
     }
 }

@@ -147,7 +147,7 @@ impl RotatingValidatorsRunner {
                 // In case some nodes are misbehaving we are sending transaction to each one.
                 for tx_processor_sender in &tx_processor_senders {
                     let process_tx_request = ProcessTxRequest {
-                        transaction: tx.clone(),
+                        transaction: tx.clone().into(),
                         is_forwarded: false,
                         check_only: false,
                     };
@@ -280,7 +280,6 @@ impl RotatingValidatorsRunner {
         )
     }
 
-    /// Returns accounts of all validators.
     pub fn all_validators_accounts(&self) -> Vec<AccountId> {
         self.validators.iter().flatten().map(|v| v.account.clone()).collect()
     }

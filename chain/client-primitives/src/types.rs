@@ -1,15 +1,17 @@
 use near_primitives::block::Block;
+use near_primitives::errors::ActionsValidationError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::MerklePath;
 use near_primitives::network::PeerId;
 use near_primitives::sharding::ChunkHash;
 use near_primitives::types::{
     AccountId, BlockHeight, BlockHeightDelta, BlockReference, EpochId, EpochReference,
-    MaybeBlockId, ShardId, TransactionOrReceiptId,
+    MaybeBlockId, ShardId, SpiceChunkId, TransactionOrReceiptId,
 };
 use near_primitives::views::{
-    EpochSyncStatusView, ExecutionOutcomeWithIdView, LightClientBlockLiteView, QueryRequest,
-    StateChangesRequestView, StateSyncStatusView, SyncStatusView,
+    ChunkExecutionProofView, EpochSyncStatusView, ExecutionOutcomeWithIdView,
+    LightClientBlockLiteView, QueryRequest, StateChangesRequestView, StateProofTarget,
+    StateProofView, StateSyncStatusView, SyncStatusView, TxStatusView,
 };
 pub use near_primitives::views::{StatusResponse, StatusSyncInfo};
 use near_time::Duration;
@@ -141,7 +143,7 @@ pub enum SyncStatus {
         start_height: BlockHeight,
         /// Current header head height.
         current_height: BlockHeight,
-        /// Highest height of our peers.
+        /// Height a peer advertises. Nothing proves it.
         highest_height: BlockHeight,
     },
     /// State sync, with different states of state sync for different shards.
@@ -153,7 +155,7 @@ pub enum SyncStatus {
         start_height: BlockHeight,
         /// Current head height.
         current_height: BlockHeight,
-        /// Highest height of our peers.
+        /// Height a peer advertises. Nothing proves it.
         highest_height: BlockHeight,
     },
 }
@@ -398,6 +400,20 @@ pub enum QueryError {
         block_hash: near_primitives::hash::CryptoHash,
     },
     #[error(
+        "account {requested_account_id} exists but is not initialized at block #{block_height}"
+    )]
+    UninitializedAccount {
+        requested_account_id: AccountId,
+        block_height: BlockHeight,
+        block_hash: CryptoHash,
+    },
+    #[error("invalid state init at block #{block_height}: {error}")]
+    InvalidStateInit {
+        error: Box<ActionsValidationError>,
+        block_height: BlockHeight,
+        block_hash: CryptoHash,
+    },
+    #[error(
         "Contract code for contract ID {contract_account_id} has never been observed on the node at block #{block_height}"
     )]
     NoContractCode {
@@ -427,10 +443,27 @@ pub enum QueryError {
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },
+    #[error(
+        "Account {requested_account_id} has more than {limit} access keys while viewing at block #{block_height}; use a paginated view_access_key_list request"
+    )]
+    TooManyAccessKeys {
+        requested_account_id: near_primitives::types::AccountId,
+        limit: u32,
+        block_height: near_primitives::types::BlockHeight,
+        block_hash: near_primitives::hash::CryptoHash,
+    },
     #[error("Function call returned an error: {vm_error}")]
     ContractExecutionError {
         vm_error: String,
         error: near_primitives::errors::FunctionCallError,
+        block_height: near_primitives::types::BlockHeight,
+        block_hash: near_primitives::hash::CryptoHash,
+    },
+    #[error("The contract refused the external call: {error:?}")]
+    ExternalCallRefused {
+        error: Box<near_primitives::errors::TxExecutionError>,
+        /// The logs of the contract's run. Empty for a call refused before its run.
+        logs: Vec<String>,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },
@@ -621,17 +654,34 @@ pub struct NetworkInfoResponse {
 /// Status of given transaction including all the subsequent receipts.
 #[derive(Debug)]
 pub struct TxStatus {
+    /// The transaction's hash. For an external call that `send_tx` waits on, the call's hash
+    /// without its state init.
     pub tx_hash: CryptoHash,
     pub signer_account_id: AccountId,
     pub fetch_receipt: bool,
+    /// For an external call, the height of the head when `send_tx` sent it. The answer is an
+    /// inclusion of the call in a later block, or an accepted inclusion in a final block.
+    pub external_call_sent_at: Option<BlockHeight>,
+}
+
+/// Outcome of the transaction status lookup, including either the status or
+/// full context on why the status is unavailable.
+#[derive(Debug)]
+pub enum TxStatusOutcome {
+    /// The node tracks the transaction's shard and observed it.
+    /// Boxed to keep the enum small (`TxStatusView` is large; the other variants are tiny).
+    Observed(Box<TxStatusView>),
+    /// The node tracks the shard but has not seen the transaction on chain.
+    NotObserved,
+    /// The node does not track the transaction's shard; the query was forwarded
+    /// to a chunk producer that does, and no answer is available yet.
+    DoesNotTrackShard { shard_id: ShardId },
 }
 
 #[derive(Debug)]
 pub enum TxStatusError {
     ChainError(near_chain_primitives::Error),
-    MissingTransaction(CryptoHash),
     InternalError(String),
-    TimeoutError,
 }
 
 impl From<near_chain_primitives::Error> for TxStatusError {
@@ -891,6 +941,90 @@ impl From<near_chain_primitives::error::Error> for GetBlockProofError {
                 Self::InternalError { error_message }
             }
             err => Self::Unreachable { error_message: err.to_string() },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct GetLightClientChunkExecutionProof {
+    pub chunk_id: SpiceChunkId,
+    pub light_client_head: CryptoHash,
+}
+
+#[derive(Debug)]
+pub struct GetLightClientExecutionOutcomeProof {
+    pub id: TransactionOrReceiptId,
+    pub light_client_head: CryptoHash,
+}
+
+#[derive(Debug)]
+pub struct GetLightClientExecutionOutcomeProofResponse {
+    pub chunk_execution_proof: ChunkExecutionProofView,
+    pub outcome_proof: ExecutionOutcomeWithIdView,
+}
+
+#[derive(Debug)]
+pub struct GetLightClientStateProof {
+    pub chunk_id: SpiceChunkId,
+    pub target: StateProofTarget,
+    pub light_client_head: CryptoHash,
+}
+
+#[derive(Debug)]
+pub struct GetLightClientStateProofResponse {
+    pub chunk_execution_proof: ChunkExecutionProofView,
+    pub state_proof: StateProofView,
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum GetLightClientProofError {
+    #[error("Chunk {chunk_id:?} is not yet certified")]
+    ChunkNotCertified { chunk_id: SpiceChunkId },
+    #[error(
+        "Light client head height {head_height} must be greater than height \
+         {certifying_block_height} of the block certifying chunk {chunk_id:?}"
+    )]
+    LightClientHeadTooOld {
+        chunk_id: SpiceChunkId,
+        certifying_block_height: BlockHeight,
+        head_height: BlockHeight,
+    },
+    #[error(
+        "Block either has never been observed on the node or has been garbage collected: \
+         {error_message}"
+    )]
+    UnknownBlock { error_message: String },
+    #[error("{transaction_or_receipt_id} does not exist")]
+    UnknownTransactionOrReceipt { transaction_or_receipt_id: CryptoHash },
+    #[error("Node doesn't track the shard where {transaction_or_receipt_id} is executed")]
+    UnavailableShard { transaction_or_receipt_id: CryptoHash, shard_id: ShardId },
+    #[error("Node does not track shard {shard_id}")]
+    ShardNotTracked { shard_id: ShardId },
+    #[error(
+        "Account {account_id} is in shard {account_shard_id}, not the requested shard \
+         {requested_shard_id}"
+    )]
+    TargetShardMismatch {
+        account_id: AccountId,
+        account_shard_id: ShardId,
+        requested_shard_id: ShardId,
+    },
+    #[error("State for chunk {chunk_id:?} is not available on this node")]
+    StateNotAvailable { chunk_id: SpiceChunkId },
+    #[error("Internal error: {error_message}")]
+    InternalError { error_message: String },
+}
+
+impl From<near_chain_primitives::error::Error> for GetLightClientProofError {
+    fn from(error: near_chain_primitives::error::Error) -> Self {
+        match error {
+            near_chain_primitives::error::Error::DBNotFoundErr(error_message) => {
+                Self::UnknownBlock { error_message }
+            }
+            near_chain_primitives::error::Error::IOErr(error) => {
+                Self::InternalError { error_message: error.to_string() }
+            }
+            err => Self::InternalError { error_message: err.to_string() },
         }
     }
 }

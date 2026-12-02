@@ -1,3 +1,5 @@
+mod early_kickout;
+mod epoch_start_fork_determinism;
 mod pick_shard_to_split;
 mod random_epochs;
 
@@ -7,7 +9,8 @@ use crate::test_utils::{
     DEFAULT_TOTAL_SUPPLY, block_info, change_stake, default_reward_calculator, epoch_config,
     epoch_info, epoch_info_with_num_seats, hash_range, record_block,
     record_block_with_final_block_hash, record_block_with_version, record_blocks,
-    record_with_block_info, reward, setup_default_epoch_manager, setup_epoch_manager, stake,
+    record_with_block_info, reward, setup_default_epoch_manager,
+    setup_default_epoch_manager_at_version, setup_epoch_manager, stake,
 };
 use itertools::Itertools;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -32,6 +35,11 @@ use near_store::test_utils::create_test_store;
 use num_rational::{Ratio, Rational32};
 use std::cmp::Ordering;
 use std::vec;
+
+/// Highest protocol version with EarlyKickout still off, for tests that must keep
+/// observing pre-activation behaviour after the feature stabilizes.
+const PV_BEFORE_EARLY_KICKOUT: ProtocolVersion =
+    ProtocolFeature::EarlyKickout.protocol_version() - 1;
 
 #[test]
 fn test_stake_validator() {
@@ -210,7 +218,7 @@ fn test_fork_finalization() {
         for (i, curr_block) in hashes.iter().enumerate().skip(2) {
             let height = i as u64;
             let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&prev_block).unwrap();
-            let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap().clone();
+            let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap();
             let block_producer_id = epoch_info.sample_block_producer(height);
             let block_producer = epoch_info.get_validator(block_producer_id);
             let account_id = block_producer.account_id();
@@ -518,19 +526,25 @@ fn test_validator_reward_one_validator() {
             ),
             rng_seed,
         )
-        .unwrap();
+        .unwrap()
+        .store_update
+        .commit();
     epoch_manager
         .record_block_info(
             block_info(h[1], 1, 1, h[0], h[0], h[1], vec![true], total_supply, num_validators),
             rng_seed,
         )
-        .unwrap();
+        .unwrap()
+        .store_update
+        .commit();
     epoch_manager
         .record_block_info(
             block_info(h[2], 2, 2, h[1], h[1], h[1], vec![true], total_supply, num_validators),
             rng_seed,
         )
-        .unwrap();
+        .unwrap()
+        .store_update
+        .commit();
     let mut validator_online_ratio = HashMap::new();
     validator_online_ratio.insert(
         "test2".parse().unwrap(),
@@ -904,7 +918,7 @@ fn test_expected_chunks() {
     for (i, curr_block) in hashes.iter().enumerate().skip(1) {
         let height = i as u64;
         let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&prev_block).unwrap();
-        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap().clone();
+        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap();
         let block_producer = epoch_info.sample_block_producer(height);
         // test1 does not produce blocks during first epoch
         if block_producer == 0 && epoch_id == initial_epoch_id {
@@ -930,6 +944,7 @@ fn test_expected_chunks() {
                 rng_seed,
             )
             .unwrap()
+            .store_update
             .commit();
         prev_block = *curr_block;
 
@@ -982,7 +997,7 @@ fn test_expected_chunks_prev_block_not_produced() {
     for (i, curr_block) in hashes.iter().enumerate().skip(1) {
         let height = i as u64;
         let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&prev_block).unwrap();
-        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap().clone();
+        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap();
         let shard_layout = epoch_manager.get_shard_layout(&epoch_id).unwrap();
         let block_producer = epoch_info.sample_block_producer(height);
         let prev_block_info = epoch_manager.get_block_info(&prev_block).unwrap();
@@ -1014,6 +1029,7 @@ fn test_expected_chunks_prev_block_not_produced() {
                     rng_seed,
                 )
                 .unwrap()
+                .store_update
                 .commit();
             prev_block = *curr_block;
         }
@@ -1105,7 +1121,7 @@ fn test_rewards_with_kickouts() {
         let block_hash = hash(height.to_le_bytes().as_ref());
 
         let epoch_id = em.get_epoch_id_from_prev_block(&prev_hash).unwrap();
-        let epoch_info = em.get_epoch_info(&epoch_id).unwrap().clone();
+        let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
         let validator_id = epoch_info.sample_block_producer(height);
         let block_producer = epoch_info.validator_account_id(validator_id);
 
@@ -1227,6 +1243,57 @@ fn test_epoch_info_aggregator() {
     let aggregator = em.get_epoch_info_aggregator_upto_last(&h[5]).unwrap();
     assert_eq!(aggregator.block_tracker, tracker);
     assert_eq!(h[1], em.epoch_info_aggregator.last_block_hash);
+}
+
+/// `version_tracker` and `all_proposals` are last-value (not additive): the
+/// highest-height write for a producer must win. Pins that contract so any future
+/// change to the aggregation order can't silently keep a stale (lower-height) value.
+/// Runs on the stable/default protocol version so it guards the production path.
+#[test]
+fn test_epoch_info_aggregator_overwrites_latest_version_and_proposal() {
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    // Single validator -> block producer is id 0 at every height, so both trackers are
+    // written on every block and the latest must win.
+    let validators = vec![("test0".parse().unwrap(), stake_amount)];
+    let mut em = setup_default_epoch_manager(validators, 100, 1, 1, 90, 60);
+
+    let low_version = PROTOCOL_VERSION - 1;
+    let high_version = PROTOCOL_VERSION;
+    let small_stake = Balance::from_yoctonear(1_000);
+    let large_stake = Balance::from_yoctonear(2_000);
+    let account: AccountId = "test0".parse().unwrap();
+
+    let h = hash_range(5);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    record_block_with_version(
+        &mut em,
+        h[0],
+        h[1],
+        1,
+        vec![stake("test0".parse().unwrap(), small_stake)],
+        low_version,
+    );
+    // Block 3 (height 2 skipped): high version + large proposal. The later block must win.
+    record_block_with_version(
+        &mut em,
+        h[1],
+        h[3],
+        3,
+        vec![stake("test0".parse().unwrap(), large_stake)],
+        high_version,
+    );
+
+    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
+    assert_eq!(
+        aggregator.version_tracker.get(&0),
+        Some(&high_version),
+        "version_tracker must hold the latest (highest-height) reported version"
+    );
+    assert_eq!(
+        aggregator.all_proposals.get(&account).map(|p| p.stake()),
+        Some(large_stake),
+        "all_proposals must hold the latest (highest-height) proposal"
+    );
 }
 
 /// If the node stops and restarts, the aggregator should be able to recover
@@ -1525,7 +1592,7 @@ fn test_chunk_producer_kickout() {
     for (prev_block, (height, curr_block)) in hashes.iter().zip(hashes.iter().enumerate().skip(1)) {
         let height = height as u64;
         let epoch_id = em.get_epoch_id_from_prev_block(prev_block).unwrap();
-        let epoch_info = em.get_epoch_info(&epoch_id).unwrap().clone();
+        let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
         let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
         let chunk_mask = (0..4)
             .map(|shard_index| {
@@ -1560,7 +1627,9 @@ fn test_chunk_producer_kickout() {
                 ),
                 rng_seed,
             )
-            .unwrap();
+            .unwrap()
+            .store_update
+            .commit();
     }
 
     let last_epoch_info =
@@ -1635,7 +1704,9 @@ fn test_chunk_validator_kickout_using_production_stats() {
                 ),
                 rng_seed,
             )
-            .unwrap();
+            .unwrap()
+            .store_update
+            .commit();
     }
 
     let last_epoch_info =
@@ -1746,7 +1817,9 @@ fn test_chunk_validator_kickout_using_endorsement_stats() {
                 }),
                 rng_seed,
             )
-            .unwrap();
+            .unwrap()
+            .store_update
+            .commit();
     }
 
     let last_epoch_info =
@@ -1918,21 +1991,46 @@ fn test_validator_consistency() {
     }
 }
 
-/// Test that when epoch length is larger than the cache size of block info cache, there is
-/// no unexpected error.
+/// Recording an epoch and finalizing it walks each block exactly once.
 #[test]
-fn test_finalize_epoch_large_epoch_length() {
+fn test_aggregator_visits_each_block_once() {
+    const EPOCH_LENGTH: usize = 10;
     let stake_amount = Balance::from_yoctonear(1_000);
     let validators =
         vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
-    let mut epoch_manager =
-        setup_default_epoch_manager(validators, (BLOCK_CACHE_SIZE + 1) as u64, 1, 2, 90, 60);
-    let h = hash_range(BLOCK_CACHE_SIZE + 2);
-    record_block(&mut epoch_manager, CryptoHash::default(), h[0], 0, vec![]);
-    for i in 1..=(BLOCK_CACHE_SIZE + 1) {
-        record_block(&mut epoch_manager, h[i - 1], h[i], i as u64, vec![]);
+    // Pinned below EarlyKickout: its per-block seeder reads the aggregator once per block,
+    // so the exact walk count asserted below only holds while the feature is off. The
+    // walk-once invariant itself is protocol-independent, and the seed path has its own
+    // coverage in the early_kickout tests.
+    let mut epoch_manager = setup_default_epoch_manager_at_version(
+        validators,
+        EPOCH_LENGTH as u64,
+        1,
+        2,
+        90,
+        60,
+        PV_BEFORE_EARLY_KICKOUT,
+    );
+    let h = hash_range(EPOCH_LENGTH + 1);
+    record_block_with_version(
+        &mut epoch_manager,
+        CryptoHash::default(),
+        h[0],
+        0,
+        vec![],
+        PV_BEFORE_EARLY_KICKOUT,
+    );
+    for i in 1..=EPOCH_LENGTH {
+        record_block_with_version(
+            &mut epoch_manager,
+            h[i - 1],
+            h[i],
+            i as u64,
+            vec![],
+            PV_BEFORE_EARLY_KICKOUT,
+        );
     }
-    let epoch_info = epoch_manager.get_epoch_info(&EpochId(h[BLOCK_CACHE_SIZE + 1])).unwrap();
+    let epoch_info = epoch_manager.get_epoch_info(&EpochId(h[EPOCH_LENGTH])).unwrap();
     assert_eq!(
         epoch_info.validators_iter().map(|v| v.account_and_stake()).collect::<Vec<_>>(),
         vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)],
@@ -1945,7 +2043,7 @@ fn test_finalize_epoch_large_epoch_length() {
         ]),
     );
     assert_eq!(
-        BLOCK_CACHE_SIZE + 2,
+        EPOCH_LENGTH + 1,
         epoch_manager.epoch_info_aggregator_loop_counter.load(std::sync::atomic::Ordering::SeqCst),
         "Expected every block to be visited exactly once"
     );
@@ -2050,7 +2148,7 @@ fn test_all_kickout_edge_case() {
     for (height, curr_block) in hashes.iter().enumerate().skip(1) {
         let height = height as u64;
         let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&prev_block).unwrap();
-        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap().clone();
+        let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap();
         let block_producer = epoch_info.sample_block_producer(height);
         let block_producer = epoch_info.validator_account_id(block_producer);
         if height < EPOCH_LENGTH {
@@ -2132,6 +2230,7 @@ fn test_protocol_version_switch() {
     let epoch_config = epoch_config(2, 1, 2, 100, 90, 60, 0, Rational32::new(1, 40))
         .for_protocol_version(PROTOCOL_VERSION);
     let genesis_protocol_version = 0;
+    let genesis_shard_layout = epoch_config.static_shard_layout().unwrap();
     let config_store = EpochConfigStore::test(BTreeMap::from_iter(vec![
         (genesis_protocol_version, Arc::new(epoch_config.clone())),
         (PROTOCOL_VERSION, Arc::new(epoch_config)),
@@ -2141,6 +2240,7 @@ fn test_protocol_version_switch() {
         2,
         config_store,
         genesis_protocol_version,
+        genesis_shard_layout,
     );
 
     let amount_staked = Balance::from_yoctonear(1_000_000);
@@ -2174,6 +2274,7 @@ fn test_protocol_version_switch_with_shard_layout_change() {
     let new_epoch_config = epoch_config(2, 4, 2, 100, 90, 60, 0, Rational32::new(1, 40))
         .for_protocol_version(PROTOCOL_VERSION);
     let genesis_protocol_version = PROTOCOL_VERSION - 1;
+    let genesis_shard_layout = old_epoch_config.static_shard_layout().unwrap();
     let config_store = EpochConfigStore::test(BTreeMap::from_iter(vec![
         (genesis_protocol_version, Arc::new(old_epoch_config)),
         (PROTOCOL_VERSION, Arc::new(new_epoch_config)),
@@ -2183,6 +2284,7 @@ fn test_protocol_version_switch_with_shard_layout_change() {
         2,
         config_store,
         genesis_protocol_version,
+        genesis_shard_layout,
     );
 
     let amount_staked = Balance::from_yoctonear(1_000_000);
@@ -2231,12 +2333,16 @@ fn test_protocol_version_switch_with_many_seats() {
         stake("test2".parse().unwrap(), amount_staked.checked_div(5).unwrap()),
     ];
 
-    let config_store = EpochConfigStore::test_single_version(
+    let epoch_config = TestEpochConfigBuilder::new().epoch_length(10).build();
+    let genesis_shard_layout = epoch_config.static_shard_layout().unwrap();
+    let config_store = EpochConfigStore::test_single_version(PROTOCOL_VERSION, epoch_config);
+    let config = AllEpochConfig::from_epoch_config_store(
+        "test-chain",
+        10,
+        config_store,
         PROTOCOL_VERSION,
-        TestEpochConfigBuilder::new().epoch_length(10).build(),
+        genesis_shard_layout,
     );
-    let config =
-        AllEpochConfig::from_epoch_config_store("test-chain", 10, config_store, PROTOCOL_VERSION);
 
     let mut epoch_manager =
         EpochManager::new(store, config, default_reward_calculator(), validators).unwrap();
@@ -2264,12 +2370,18 @@ fn test_version_switch_kickout_old_version() {
     let epoch_length = 2;
     let epoch_config = epoch_config(epoch_length, 1, 2, 100, 90, 60, 0, Rational32::new(0, 1))
         .for_protocol_version(version);
+    let genesis_shard_layout = epoch_config.static_shard_layout().unwrap();
     let config_store = EpochConfigStore::test(BTreeMap::from_iter(vec![
         (version, Arc::new(epoch_config.clone())),
         (new_version, Arc::new(epoch_config)),
     ]));
-    let config =
-        AllEpochConfig::from_epoch_config_store("test-chain", 2, config_store, PROTOCOL_VERSION);
+    let config = AllEpochConfig::from_epoch_config_store(
+        "test-chain",
+        2,
+        config_store,
+        PROTOCOL_VERSION,
+        genesis_shard_layout,
+    );
 
     let (large_stake, small_stake) = (Balance::from_yoctonear(1_000), Balance::from_yoctonear(100));
     let validators = vec![
@@ -2346,6 +2458,7 @@ fn test_final_block_consistency() {
             [0; 32],
         )
         .unwrap()
+        .store_update
         .commit();
     let new_epoch_aggregator_final_hash = epoch_manager.epoch_info_aggregator.last_block_hash;
     assert_eq!(epoch_aggregator_final_hash, new_epoch_aggregator_final_hash);
@@ -3212,7 +3325,6 @@ fn test_chunk_header(h: &[CryptoHash], signer: &ValidatorSigner) -> ShardChunkHe
             BandwidthRequests::empty(),
             None,
             signer,
-            PROTOCOL_VERSION,
         ))
     }
 }
@@ -3446,7 +3558,7 @@ fn test_possible_epochs_of_height_around_tip() {
             DEFAULT_TOTAL_SUPPLY,
             num_validators,
         );
-        epoch_manager.write().record_block_info(block_info, [0; 32]).unwrap().commit();
+        epoch_manager.write().record_block_info(block_info, [0; 32]).unwrap().store_update.commit();
         let tip = Tip {
             height,
             last_block_hash: h[i],
@@ -3510,7 +3622,7 @@ fn test_possible_epochs_of_height_around_tip() {
             DEFAULT_TOTAL_SUPPLY,
             num_validators,
         );
-        epoch_manager.write().record_block_info(block_info, [0; 32]).unwrap().commit();
+        epoch_manager.write().record_block_info(block_info, [0; 32]).unwrap().store_update.commit();
         let tip = Tip {
             height,
             last_block_hash: h[i],
@@ -3690,4 +3802,263 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
         !epoch_manager.is_next_block_in_next_epoch(&v5_lagging).unwrap(),
         "epoch should not advance when last_certified_block_epoch is behind block epoch"
     );
+}
+
+/// Records one block (`prev == default` for genesis) and seeds its anchor row.
+///
+/// Endorsements are built at the chunk height (`prev.height + 1`), which differs
+/// from the block height only when the block skips heights above its parent.
+fn record_seeded_block(
+    em: &mut EpochManager,
+    hash: CryptoHash,
+    height: BlockHeight,
+    prev: CryptoHash,
+) {
+    let genesis = prev == CryptoHash::default();
+    let epoch_id = if genesis { EpochId::default() } else { em.get_epoch_id(&prev).unwrap() };
+    let chunk_height =
+        if genesis { height } else { em.get_block_info(&prev).unwrap().height() + 1 };
+    let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
+    let num_shards = shard_layout.shard_ids().count();
+    let chunk_endorsements = ChunkEndorsementsBitmap::from_endorsements(
+        shard_layout
+            .shard_ids()
+            .map(|shard_id| {
+                let assignments =
+                    em.get_chunk_validator_assignments(&epoch_id, shard_id, chunk_height).unwrap();
+                vec![true; assignments.assignments().iter().len()]
+            })
+            .collect(),
+    );
+    em.record_block_info(
+        BlockInfo::new(
+            hash,
+            height,
+            height.saturating_sub(2),
+            prev,
+            prev,
+            vec![],
+            vec![true; num_shards],
+            DEFAULT_TOTAL_SUPPLY,
+            PROTOCOL_VERSION,
+            height * NUM_NS_IN_SECOND,
+            chunk_endorsements,
+            None,
+        ),
+        [0; 32],
+    )
+    .unwrap()
+    .store_update
+    .commit();
+}
+
+/// Records the consecutive chain `h` (`h[0]` genesis) and seeds each anchor row.
+fn record_seeded_anchored_chain(em: &mut EpochManager, h: &[CryptoHash]) {
+    let mut prev = CryptoHash::default();
+    for (height, hash) in h.iter().enumerate() {
+        record_seeded_block(em, *hash, height as u64, prev);
+        prev = *hash;
+    }
+}
+
+/// Aggregator attributes chunk production via the anchor's DB row, not the canonical sampler.
+#[test]
+fn test_aggregator_anchored_chunk_producers() {
+    use near_primitives::utils::get_block_shard_id;
+    use near_store::DBCol;
+
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators =
+        vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
+    let mut em = setup_epoch_manager(
+        validators,
+        10,
+        1,
+        2,
+        10,
+        10,
+        0,
+        default_reward_calculator(),
+        Rational32::new(0, 1),
+    );
+    let h = hash_range(4);
+    record_seeded_anchored_chain(&mut em, &h);
+
+    let epoch_id = em.get_epoch_id(&h[3]).unwrap();
+    let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
+    let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
+    let shard_id = shard_layout.shard_ids().next().unwrap();
+
+    // The chunk at height 3 anchors at h[1] (same epoch). Replace the row with
+    // the validator the canonical sampler would NOT pick.
+    let canonical_id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3).unwrap();
+    let anchored_id = 1 - canonical_id;
+    let anchored_stake = epoch_info.get_validator(anchored_id);
+    {
+        let key = get_block_shard_id(&h[1], shard_id);
+        let mut update = em.store.store_ref().store_update();
+        update.delete(DBCol::ChunkProducers, &key);
+        update.commit();
+        let mut update = em.store.store_ref().store_update();
+        update.insert_ser(DBCol::ChunkProducers, &key, &anchored_stake);
+        update.commit();
+    }
+
+    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
+    let stats = &aggregator.shard_tracker[&shard_id];
+
+    let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
+    for height in 1..=2 {
+        let id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, height).unwrap();
+        *expected.entry(id).or_default() += 1;
+    }
+    *expected.entry(anchored_id).or_default() += 1;
+    for validator_id in [0, 1] {
+        let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
+        let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+        assert_eq!(
+            actual_count, expected_count,
+            "chunk production attribution mismatch for validator {validator_id}"
+        );
+    }
+}
+
+/// Missing anchor row at the epoch's first block (the epoch-sync case) must fall
+/// back to the sampler without tripping the missing-row `debug_assert`.
+#[test]
+fn test_aggregator_missing_epoch_first_block_row_falls_back() {
+    use near_primitives::utils::get_block_shard_id;
+    use near_store::DBCol;
+
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators =
+        vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
+    let mut em = setup_epoch_manager(
+        validators,
+        10,
+        1,
+        2,
+        10,
+        10,
+        0,
+        default_reward_calculator(),
+        Rational32::new(0, 1),
+    );
+    let h = hash_range(4);
+    record_seeded_anchored_chain(&mut em, &h);
+
+    let epoch_id = em.get_epoch_id(&h[3]).unwrap();
+    let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
+    let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
+
+    // `h[1]` is the epoch's first real block (genesis `h[0]` is pre-genesis);
+    // the height-3 chunk anchors at it. Drop its row to mimic epoch-sync.
+    assert_eq!(&h[1], em.get_block_info(&h[1]).unwrap().epoch_first_block());
+    {
+        let mut update = em.store.store_ref().store_update();
+        for shard_id in shard_layout.shard_ids() {
+            update.delete(DBCol::ChunkProducers, &get_block_shard_id(&h[1], shard_id));
+        }
+        update.commit();
+    }
+
+    // Must not panic despite the missing first-block row.
+    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
+
+    // All heights resolve to the plain sampler (height 3 via the first-block miss).
+    for shard_id in shard_layout.shard_ids() {
+        let stats = &aggregator.shard_tracker[&shard_id];
+        let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
+        for height in 1..=3 {
+            let id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, height).unwrap();
+            *expected.entry(id).or_default() += 1;
+        }
+        for validator_id in [0, 1] {
+            let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
+            let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+            assert_eq!(
+                actual_count, expected_count,
+                "chunk production attribution mismatch for validator {validator_id} on shard {shard_id}"
+            );
+        }
+    }
+}
+
+/// Under a skip, the missing-row fallback must sample at `anchor.height + 2`, not
+/// the chunk height. With `prev` skipping above the grandparent anchor (the
+/// post-epoch-sync shape), those differ, so the producer is anchor-determined.
+#[test]
+fn test_aggregator_skip_anchor_uses_anchor_height() {
+    use near_primitives::utils::get_block_shard_id;
+    use near_store::DBCol;
+
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators =
+        vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
+    let mut em = setup_epoch_manager(
+        validators,
+        10,
+        1,
+        2,
+        10,
+        10,
+        0,
+        default_reward_calculator(),
+        Rational32::new(0, 1),
+    );
+    let h = hash_range(5);
+    // Deliberate skip: `h[3]` builds on `h[1]`, skipping height 2.
+    record_seeded_block(&mut em, h[0], 0, CryptoHash::default());
+    record_seeded_block(&mut em, h[1], 1, h[0]);
+    record_seeded_block(&mut em, h[3], 3, h[1]);
+    record_seeded_block(&mut em, h[4], 4, h[3]);
+
+    let epoch_id = em.get_epoch_id(&h[4]).unwrap();
+    let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
+    let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
+
+    // `h[4]`'s anchor is `h[3].prev == h[1]` (height 1), but its chunk height is
+    // `h[3].height + 1 == 4`. Dropping `h[1]`'s row forces the fallback, which
+    // samples at `anchor.height + 2 == 3`, not at chunk height 4.
+    assert_eq!(&h[1], em.get_block_info(&h[1]).unwrap().epoch_first_block());
+    {
+        let mut update = em.store.store_ref().store_update();
+        for shard_id in shard_layout.shard_ids() {
+            update.delete(DBCol::ChunkProducers, &get_block_shard_id(&h[1], shard_id));
+        }
+        update.commit();
+    }
+
+    // The test only discriminates when `sample(3) != sample(4)`.
+    let discriminating = shard_layout.shard_ids().any(|shard_id| {
+        epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3)
+            != epoch_info.sample_chunk_producer(&shard_layout, shard_id, 4)
+    });
+    assert!(
+        discriminating,
+        "config does not exercise the skip divergence (sample(3) == sample(4) on every shard)"
+    );
+
+    // Must not panic: anchor `h[1]` is `epoch_first_block`, so the assert holds.
+    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[4]).unwrap();
+
+    // Counted blocks resolve to: h[1] -> sample(1) (genesis-parent None arm),
+    // h[3] -> sample(2) (anchor h[0] seeded), h[4] -> sample(3) (anchor h[1]
+    // absent -> fallback at anchor.height + 2).
+    for shard_id in shard_layout.shard_ids() {
+        let stats = &aggregator.shard_tracker[&shard_id];
+        let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
+        for height in [1, 2, 3] {
+            let id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, height).unwrap();
+            *expected.entry(id).or_default() += 1;
+        }
+        for validator_id in [0, 1] {
+            let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
+            let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+            assert_eq!(
+                actual_count, expected_count,
+                "chunk production attribution mismatch for validator {validator_id} on shard {shard_id}"
+            );
+        }
+    }
 }

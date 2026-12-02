@@ -1,4 +1,12 @@
-use crate::{Chain, ChainStoreAccess, ChainStoreUpdate};
+use crate::metrics;
+use crate::spice::all_stake_fallback::{
+    endorsers_certify_chunk, fallback_eligible, fallback_endorsers, is_fallback_only_chunk,
+};
+use crate::spice::ancestry_endorsements::AncestryEndorsements;
+use crate::spice::boundary::{
+    boundary_uncertified_chunks, get_uncertified_chunks_of_pre_spice_block,
+};
+use crate::{Chain, ChainStoreAccess, ChainStoreUpdate, byzantine_assert};
 use near_chain_primitives::Error;
 use near_crypto::Signature;
 use near_epoch_manager::EpochManagerAdapter;
@@ -11,8 +19,9 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::merklize;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::spice::chunk_endorsement::{
-    SpiceEndorsementCoreStatement, SpiceStoredVerifiedEndorsement,
+    SpiceEndorsementCoreStatement, SpiceEndorsementSignedData, SpiceStoredVerifiedEndorsement,
 };
+use near_primitives::stateless_validation::validator_assignment::ChunkValidatorAssignments;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
@@ -20,12 +29,20 @@ use near_primitives::types::{
     EpochId, ShardId, SpiceChunkEndorsementStats, SpiceChunkId, SpiceUncertifiedChunkInfo,
     ValidatorId,
 };
-use near_primitives::utils::{get_endorsements_key, get_execution_results_key};
+use near_primitives::utils::{
+    get_endorsements_key, get_execution_results_key, get_uncertified_execution_results_key,
+};
+use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use near_store::{DBCol, Store};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Upper bound on the number of distinct chunks a single block's core statements may reference.
+/// This bounds the maximum size of core statements in a block. It also limits how much
+/// each block can advance the execution frontier on average: at most MAX_REFERENCED_CHUNKS_PER_BLOCK / num_shards
+/// heights per block.
+pub const MAX_REFERENCED_CHUNKS_PER_BLOCK: usize = 100;
 
 #[derive(Clone)]
 pub struct SpiceCoreReader {
@@ -64,7 +81,7 @@ impl SpiceCoreReader {
             .exists(DBCol::endorsements(), &get_endorsements_key(block_hash, shard_id, account_id))
     }
 
-    fn get_endorsement(
+    pub fn get_endorsement(
         &self,
         block_hash: &CryptoHash,
         shard_id: ShardId,
@@ -73,6 +90,40 @@ impl SpiceCoreReader {
         self.chain_store
             .store()
             .get_ser(DBCol::endorsements(), &get_endorsements_key(block_hash, shard_id, account_id))
+    }
+
+    pub fn get_uncertified_execution_result(
+        &self,
+        execution_result_hash: &ChunkExecutionResultHash,
+    ) -> Option<Arc<ChunkExecutionResult>> {
+        let key = get_uncertified_execution_results_key(execution_result_hash);
+        self.chain_store.store().caching_get_ser(DBCol::uncertified_execution_results(), &key)
+    }
+
+    /// Adds to `endorsers` each validator of `assignment` whose stored endorsement attests
+    /// `result_hash`.
+    pub(crate) fn extend_with_stored_endorsers(
+        &self,
+        chunk_id: &SpiceChunkId,
+        result_hash: &ChunkExecutionResultHash,
+        assignment: &ChunkValidatorAssignments,
+        mut endorsers: HashSet<AccountId>,
+    ) -> HashSet<AccountId> {
+        for (account_id, _) in assignment.assignments() {
+            if endorsers.contains(account_id) {
+                continue;
+            }
+            let Some(stored) =
+                self.get_endorsement(&chunk_id.block_hash, chunk_id.shard_id, account_id)
+            else {
+                continue;
+            };
+            if stored.execution_result_hash != *result_hash {
+                continue;
+            }
+            endorsers.insert(account_id.clone());
+        }
+        endorsers
     }
 
     fn get_execution_result(
@@ -93,27 +144,51 @@ impl SpiceCoreReader {
                 outgoing_receipts_root: CryptoHash::default(),
             })))
         } else {
-            Ok(self.get_execution_result_from_store(block_header.hash(), shard_id))
+            Ok(get_execution_result_from_store(&self.chain_store, block_header.hash(), shard_id))
         }
     }
 
-    fn get_execution_result_from_store(
-        &self,
-        block_hash: &CryptoHash,
-        shard_id: ShardId,
-    ) -> Option<Arc<ChunkExecutionResult>> {
-        let key = get_execution_results_key(block_hash, shard_id);
-        self.chain_store.store().caching_get_ser(DBCol::execution_results(), &key)
-    }
-
     /// Returns the list of uncertified chunks as of the given block.
-    /// Returns an empty vec for genesis or non-Spice blocks.
+    /// Returns an empty vec for genesis and for pre-spice blocks other than the last
+    /// pre-spice block, whose seeded row is returned.
     /// Errors if a Spice block is missing uncertified_chunks in storage.
     pub fn get_uncertified_chunks(
         &self,
         block_hash: &CryptoHash,
     ) -> Result<Vec<SpiceUncertifiedChunkInfo>, Error> {
         get_uncertified_chunks(&self.chain_store, block_hash)
+    }
+
+    /// `chunk_id`'s record as of `carrying_prev_hash`, absent once the chunk is certified there.
+    pub fn uncertified_chunk_info(
+        &self,
+        carrying_prev_hash: &CryptoHash,
+        chunk_id: &SpiceChunkId,
+    ) -> Result<Option<SpiceUncertifiedChunkInfo>, Error> {
+        Ok(self
+            .get_uncertified_chunks(carrying_prev_hash)?
+            .into_iter()
+            .find(|chunk_info| &chunk_info.chunk_id == chunk_id))
+    }
+
+    /// Whether `chunk_id` may certify via the all-stake fallback in a block at `carrying_height`
+    /// built on `carrying_prev_hash`. False once the chunk is certified there.
+    pub fn fallback_eligible_in_carrying_block(
+        &self,
+        carrying_height: BlockHeight,
+        carrying_prev_hash: &CryptoHash,
+        chunk_id: &SpiceChunkId,
+    ) -> Result<bool, Error> {
+        let Some(chunk_info) = self.uncertified_chunk_info(carrying_prev_hash, chunk_id)? else {
+            return Ok(false);
+        };
+        let chunk_block_header = self.chain_store.get_block_header(&chunk_id.block_hash)?;
+        fallback_eligible(
+            self.epoch_manager.as_ref(),
+            &chunk_block_header,
+            &chunk_info,
+            carrying_height,
+        )
     }
 
     /// Returns ChunkExtra for a given chunk, trying the ChunkExtra column first
@@ -198,7 +273,7 @@ impl SpiceCoreReader {
             let Some(result) = self.get_execution_result(block_header, shard_id)? else {
                 continue;
             };
-            results.insert(shard_id, result.clone());
+            results.insert(shard_id, result);
         }
         Ok(results)
     }
@@ -218,7 +293,7 @@ impl SpiceCoreReader {
             let Some(result) = self.get_execution_result(block_header, shard_id)? else {
                 return Ok(None);
             };
-            results.insert(shard_id, result.clone());
+            results.insert(shard_id, result);
         }
         Ok(Some(BlockExecutionResults(results)))
     }
@@ -303,6 +378,46 @@ impl SpiceCoreReader {
         Ok(())
     }
 
+    /// The stored endorsements the producer holds for `accounts`, as endorsement core statements.
+    /// Accounts whose endorsement isn't in the store are skipped.
+    fn stored_endorsements<'a>(
+        &'a self,
+        chunk_id: &'a SpiceChunkId,
+        accounts: impl IntoIterator<Item = &'a AccountId> + 'a,
+    ) -> impl Iterator<Item = SpiceCoreStatement> + 'a {
+        accounts.into_iter().filter_map(move |account_id| {
+            let endorsement =
+                self.get_endorsement(&chunk_id.block_hash, chunk_id.shard_id, account_id)?;
+            Some(endorsement.into_core_statement(chunk_id.clone(), account_id.clone()))
+        })
+    }
+
+    /// The not-yet-on-chain non-designated (fallback-set) endorsements. Included over successive
+    /// blocks, so they accumulate toward the all-stake threshold rather than one fat
+    /// certifying block.
+    fn fallback_endorsements(
+        &self,
+        chunk_block_header: &BlockHeader,
+        chunk_info: &SpiceUncertifiedChunkInfo,
+    ) -> Result<Vec<SpiceCoreStatement>, Error> {
+        let chunk_id = &chunk_info.chunk_id;
+        let epoch_id = chunk_block_header.epoch_id();
+        let endorsers = fallback_endorsers(
+            self.epoch_manager.as_ref(),
+            epoch_id,
+            chunk_id.shard_id,
+            chunk_block_header.height(),
+        )?;
+        let on_chain: HashSet<&AccountId> = chunk_info
+            .present_fallback_endorsements
+            .iter()
+            .map(|(account_id, _)| account_id)
+            .collect();
+        let fallback_accounts =
+            endorsers.iter().filter(|account_id| !on_chain.contains(account_id));
+        Ok(self.stored_endorsements(chunk_id, fallback_accounts).collect())
+    }
+
     pub fn core_statements_for_next_block(
         &self,
         block_header: &BlockHeader,
@@ -315,32 +430,74 @@ impl SpiceCoreReader {
         let uncertified_chunks = self.get_uncertified_chunks(block_hash)?;
 
         let mut core_statements = Vec::new();
-        for chunk_info in uncertified_chunks {
-            for account_id in chunk_info.missing_endorsements {
-                if let Some(endorsement) = self.get_endorsement(
-                    &chunk_info.chunk_id.block_hash,
-                    chunk_info.chunk_id.shard_id,
-                    &account_id,
-                ) {
-                    core_statements.push(
-                        endorsement.into_core_statement(chunk_info.chunk_id.clone(), account_id),
-                    );
+        let mut referenced_chunks = 0;
+        let mut uncertified_chunks = uncertified_chunks.into_iter();
+        for chunk_info in uncertified_chunks.by_ref() {
+            let statements = self.core_statements_for_chunk(block_header, chunk_info)?;
+            if !statements.is_empty() {
+                core_statements.extend(statements);
+                referenced_chunks += 1;
+                if referenced_chunks >= MAX_REFERENCED_CHUNKS_PER_BLOCK {
+                    break;
                 }
             }
+        }
+        let skipped = uncertified_chunks.len();
+        if skipped > 0 {
+            tracing::debug!(
+                target: "spice_core",
+                prev_hash = ?block_hash,
+                skipped,
+                limit = MAX_REFERENCED_CHUNKS_PER_BLOCK,
+                "reached the limit on chunks referenced by core statements",
+            );
+        }
+        Ok(core_statements)
+    }
 
-            let Some(execution_result) = self.get_execution_result_from_store(
-                &chunk_info.chunk_id.block_hash,
-                chunk_info.chunk_id.shard_id,
-            ) else {
-                continue;
-            };
+    /// Returns core statements this node can contribute for a single uncertified chunk: the
+    /// endorsements it holds that are not on chain yet, and the chunk's execution result if the
+    /// chunk is certified locally. `block_header` is the block the next one is built on.
+    fn core_statements_for_chunk(
+        &self,
+        block_header: &BlockHeader,
+        chunk_info: SpiceUncertifiedChunkInfo,
+    ) -> Result<Vec<SpiceCoreStatement>, Error> {
+        // +1 for the execution result
+        let mut statements = Vec::with_capacity(chunk_info.missing_endorsements.len() + 1);
+
+        // Designated endorsements the producer holds that aren't on chain yet.
+        statements.extend(
+            self.stored_endorsements(&chunk_info.chunk_id, &chunk_info.missing_endorsements),
+        );
+
+        // Once uncertified past the fallback window, also include the non-designated endorsements.
+        // height() + 1 underestimates the next block's height, but eligibility is monotone in it
+        // so anything eligible here stays eligible at the height validation checks against.
+        let chunk_block_header =
+            self.chain_store.get_block_header(&chunk_info.chunk_id.block_hash)?;
+        if fallback_eligible(
+            self.epoch_manager.as_ref(),
+            &chunk_block_header,
+            &chunk_info,
+            block_header.height() + 1,
+        )? {
+            statements.extend(self.fallback_endorsements(&chunk_block_header, &chunk_info)?);
+        }
+
+        if let Some(execution_result) = get_execution_result_from_store(
+            &self.chain_store,
+            &chunk_info.chunk_id.block_hash,
+            chunk_info.chunk_id.shard_id,
+        ) {
             // Execution results are stored only for endorsed chunks.
-            core_statements.push(SpiceCoreStatement::ChunkExecutionResult {
+            statements.push(SpiceCoreStatement::ChunkExecutionResult {
                 chunk_id: chunk_info.chunk_id,
                 execution_result: Arc::unwrap_or_clone(execution_result),
             });
         }
-        Ok(core_statements)
+
+        Ok(statements)
     }
 
     /// Epoch id of the last fully certified block as of `prev_hash`.
@@ -425,19 +582,75 @@ impl SpiceCoreReader {
         Ok(())
     }
 
+    fn validators_len(&self, epoch_id: &EpochId) -> Result<usize, InvalidSpiceCoreStatementsError> {
+        self.epoch_manager
+            .get_epoch_info(epoch_id)
+            .map(|epoch_info| epoch_info.validators_len())
+            .map_err(|err| {
+                tracing::debug!(target: "spice_core", ?epoch_id, ?err, "failed getting epoch info");
+                InvalidSpiceCoreStatementsError::UnknownEpoch { epoch_id: *epoch_id }
+            })
+    }
+
+    pub(crate) fn max_core_statements_per_block(
+        &self,
+        block_header: &BlockHeader,
+    ) -> Result<usize, InvalidSpiceCoreStatementsError> {
+        let epoch_id = block_header.epoch_id();
+        let prev_epoch_id = self
+            .epoch_manager
+            .get_prev_epoch_id_from_prev_block(block_header.prev_hash())
+            .map_err(|err| {
+                tracing::debug!(
+                    target: "spice_core",
+                    prev_hash = ?block_header.prev_hash(),
+                    ?err,
+                    "failed getting prev epoch id",
+                );
+                InvalidSpiceCoreStatementsError::UnknownPrevEpoch {
+                    prev_hash: *block_header.prev_hash(),
+                }
+            })?;
+
+        // Blocks can carry statements for the current and the previous epoch.
+        // Each validator may contribute one endorsement for every chunk.
+        let validators_len =
+            self.validators_len(epoch_id)?.max(self.validators_len(&prev_epoch_id)?);
+        // Besides endorsements, there may be one execution result included.
+        let max_statements_per_chunk = validators_len.saturating_add(1);
+        Ok(MAX_REFERENCED_CHUNKS_PER_BLOCK.saturating_mul(max_statements_per_chunk))
+    }
+
+    /// Verifies `endorsement`'s signature against its signer's keys for the endorsed chunk's
+    /// block, returning the signed data and signature. The error is a reason string for
+    /// `InvalidCoreStatement`.
+    fn verify_endorsement_signature<'e>(
+        &self,
+        endorsement: &'e SpiceEndorsementCoreStatement,
+    ) -> Result<(&'e SpiceEndorsementSignedData, &'e Signature), &'static str> {
+        let public_keys = self
+            .epoch_manager
+            .get_validator_signing_keys_for_block(
+                &endorsement.chunk_id().block_hash,
+                endorsement.account_id(),
+            )
+            .map_err(|_| "endorsement from non-validator")?;
+        endorsement.verified_signed_data(&public_keys).ok_or("invalid signature")
+    }
+
     pub fn validate_core_statements_in_block(
         &self,
         block: &Block,
     ) -> Result<(), InvalidSpiceCoreStatementsError> {
         use InvalidSpiceCoreStatementsError::*;
 
-        fn get_block(
-            store: &Store,
+        fn get_header(
+            chain_store: &ChainStoreAdapter,
             block_hash: &CryptoHash,
-        ) -> Result<Arc<Block>, InvalidSpiceCoreStatementsError> {
-            store
-                .caching_get_ser(DBCol::Block, block_hash.as_ref())
-                .ok_or(UnknownBlock { block_hash: *block_hash })
+        ) -> Result<Arc<BlockHeader>, InvalidSpiceCoreStatementsError> {
+            chain_store
+                .get_block_header(block_hash)
+                .map_err(|_| UnknownBlock { block_hash: *block_hash })
         }
 
         let prev_uncertified_chunks = self
@@ -446,77 +659,91 @@ impl SpiceCoreReader {
                 tracing::debug!(target: "spice_core", prev_hash=?block.header().prev_hash(), ?err, "failed getting uncertified_chunks");
                 NoPrevUncertifiedChunks
             })?;
-        let waiting_on_endorsements: HashSet<_> = prev_uncertified_chunks
-            .iter()
-            .flat_map(|info| {
-                info.missing_endorsements.iter().map(|account_id| (&info.chunk_id, account_id))
-            })
-            .collect();
-        let known_endorsements: HashMap<
-            (&SpiceChunkId, &AccountId),
-            &SpiceStoredVerifiedEndorsement,
-        > = prev_uncertified_chunks
-            .iter()
-            .flat_map(|info| {
-                info.present_endorsements
-                    .iter()
-                    .map(|(account_id, endorsement)| ((&info.chunk_id, account_id), endorsement))
-            })
-            .collect();
+
+        let core_statements = block.spice_core_statements();
+        let max_core_statements = self.max_core_statements_per_block(block.header())?;
+        if core_statements.len() > max_core_statements {
+            return Err(TooManyCoreStatements { limit: max_core_statements });
+        }
+
+        let mut referenced_chunks: HashSet<&SpiceChunkId> = HashSet::new();
+        for core_statement in core_statements {
+            referenced_chunks.insert(core_statement.chunk_id());
+            if referenced_chunks.len() > MAX_REFERENCED_CHUNKS_PER_BLOCK {
+                return Err(TooManyReferencedChunks { limit: MAX_REFERENCED_CHUNKS_PER_BLOCK });
+            }
+        }
+
+        let ancestry_endorsements = AncestryEndorsements::collect(&prev_uncertified_chunks);
 
         let mut in_block_endorsements: HashMap<
             &SpiceChunkId,
             HashMap<ChunkExecutionResultHash, HashMap<&AccountId, Signature>>,
         > = HashMap::new();
+        let mut endorsed_chunk_accounts: HashSet<(&SpiceChunkId, &AccountId)> = HashSet::new();
         let mut block_execution_results = HashMap::new();
         let mut max_endorsed_height_created = HashMap::new();
+        // Eligibility is per chunk, while a block may carry one endorsement per validator for it.
+        let mut fallback_eligible_by_chunk: HashMap<&SpiceChunkId, bool> = HashMap::new();
 
         for (index, core_statement) in block.spice_core_statements().iter().enumerate() {
             match core_statement {
                 SpiceCoreStatement::Endorsement(endorsement) => {
                     let chunk_id = endorsement.chunk_id();
                     let account_id = endorsement.account_id();
-                    // TODO(spice): reject more than one endorsement per (chunk, account),
-                    // regardless of result hash. The dup check below is per result hash and
-                    // `waiting_on_endorsements` is not updated mid-loop, so a validator can
-                    // equivocate (endorse two results for one chunk) and count toward both.
-                    // Checking contents of waiting_on_endorsements makes sure that
-                    // chunk_id and account_id are valid.
-                    if !waiting_on_endorsements.contains(&(chunk_id, account_id)) {
+                    // Re-inclusion of an endorsement already carried in the ancestry is invalid.
+                    if ancestry_endorsements.is_on_chain(chunk_id, account_id) {
                         return Err(InvalidCoreStatement {
                             index,
-                            // It can either be already included in the ancestry or be for a block
-                            // outside of ancestry.
+                            reason: "endorsement is irrelevant",
+                        });
+                    }
+                    let Some(chunk_info) = ancestry_endorsements.uncertified_chunk_info(chunk_id)
+                    else {
+                        return Err(InvalidCoreStatement {
+                            index,
+                            reason: "endorsement is irrelevant",
+                        });
+                    };
+                    let endorsement_header = get_header(&self.chain_store, &chunk_id.block_hash)?;
+                    // Non-designated endorsements are admissible only once the chunk is
+                    // fallback-eligible.
+                    if !ancestry_endorsements.is_pending_designated(chunk_id, account_id)
+                        && !*fallback_eligible_by_chunk.entry(chunk_id).or_insert_with(|| {
+                            fallback_eligible(
+                                self.epoch_manager.as_ref(),
+                                &endorsement_header,
+                                chunk_info,
+                                block.header().height(),
+                            )
+                            .expect("epoch of an uncertified chunk's block is known")
+                        })
+                    {
+                        return Err(InvalidCoreStatement {
+                            index,
                             reason: "endorsement is irrelevant",
                         });
                     }
 
-                    let block = get_block(self.chain_store.store_ref(), &chunk_id.block_hash)?;
+                    let (signed_data, signature) =
+                        self.verify_endorsement_signature(endorsement)
+                            .map_err(|reason| InvalidCoreStatement { index, reason })?;
 
-                    let validator_info = self
-                        .epoch_manager
-                        .get_validator_by_account_id(block.header().epoch_id(), account_id)
-                        .expect("we are waiting on endorsement for this account so relevant validator has to exist");
-
-                    let Some((signed_data, signature)) =
-                        endorsement.verified_signed_data(validator_info.public_key())
-                    else {
-                        return Err(InvalidCoreStatement { index, reason: "invalid signature" });
-                    };
-
-                    if in_block_endorsements
-                        .entry(chunk_id)
-                        .or_default()
-                        .entry(signed_data.execution_result_hash.clone())
-                        .or_default()
-                        .insert(account_id, signature.clone())
-                        .is_some()
-                    {
+                    // Reject more than one endorsement per (chunk, account) regardless of result
+                    // hash, so an equivocating validator cannot count toward two results.
+                    if !endorsed_chunk_accounts.insert((chunk_id, account_id)) {
                         return Err(InvalidCoreStatement {
                             index,
                             reason: "duplicate endorsement",
                         });
                     }
+
+                    in_block_endorsements
+                        .entry(chunk_id)
+                        .or_default()
+                        .entry(signed_data.execution_result_hash.clone())
+                        .or_default()
+                        .insert(account_id, signature.clone());
                 }
                 SpiceCoreStatement::ChunkExecutionResult { chunk_id, execution_result } => {
                     if block_execution_results.insert(chunk_id, (execution_result, index)).is_some()
@@ -527,8 +754,7 @@ impl SpiceCoreReader {
                         });
                     }
 
-                    let block = get_block(self.chain_store.store_ref(), &chunk_id.block_hash)?;
-                    let height = block.header().height();
+                    let height = get_header(&self.chain_store, &chunk_id.block_hash)?.height();
 
                     let max_endorsed_height =
                         max_endorsed_height_created.entry(chunk_id.shard_id).or_insert(height);
@@ -539,7 +765,7 @@ impl SpiceCoreReader {
 
         // TODO(spice): Add validation that endorsements for blocks are included only when previous
         // block is fully endorsed (as part of block we are validating or it's ancestry).
-        for (chunk_id, _) in &waiting_on_endorsements {
+        for chunk_id in ancestry_endorsements.uncertified_chunk_ids() {
             if block_execution_results.contains_key(chunk_id) {
                 continue;
             }
@@ -548,46 +774,41 @@ impl SpiceCoreReader {
             else {
                 continue;
             };
-            let block = get_block(self.chain_store.store_ref(), &chunk_id.block_hash)?;
-            let height = block.header().height();
+            let height = get_header(&self.chain_store, &chunk_id.block_hash)?.height();
             if height < *max_endorsed_height_created {
-                // We cannot be waiting on an endorsement for chunk created at height that is less
-                // than maximum endorsed height for the chunk as that would mean that child is
-                // endorsed before parent.
-                return Err(SkippedExecutionResult { chunk_id: (*chunk_id).clone() });
+                // A chunk below the maximum endorsed height for its shard cannot still be
+                // uncertified, or a child would be endorsed before its parent. Keyed off
+                // uncertified, not off a missing designated endorsement: a fallback-only chunk
+                // can hold every designated one and stay uncertified.
+                return Err(SkippedExecutionResult { chunk_id: chunk_id.clone() });
             }
         }
 
         for (chunk_id, mut on_chain_endorsements) in in_block_endorsements {
-            let block = get_block(self.chain_store.store_ref(), &chunk_id.block_hash)?;
-            let chunk_validator_assignments = self
-                .epoch_manager
-                .get_chunk_validator_assignments(
-                    &block.header().epoch_id(),
-                    chunk_id.shard_id,
-                    block.header().height(),
-                )
-                .expect(
-                    "since we are waiting for endorsement we should know it's validator assignments",
-                );
-            for (account_id, _) in chunk_validator_assignments.assignments() {
-                // We cannot look for endorsements in store since there they are written by a
-                // separate actor which isn't synchronized with block processing.
-                if !waiting_on_endorsements.contains(&(chunk_id, account_id)) {
-                    let endorsement = known_endorsements.get(&(chunk_id, account_id))
-                        .expect(
-                        "if we aren't waiting for endorsement in this block it should be in ancestry and known"
-                    );
-                    on_chain_endorsements
-                        .entry(endorsement.execution_result_hash.clone())
-                        .or_default()
-                        .insert(account_id, endorsement.signature.clone());
-                }
+            let chunk_header = get_header(&self.chain_store, &chunk_id.block_hash)?;
+            // Add the on-chain ancestry endorsements (designated and non-designated) to the in-block
+            // ones, grouped by attested result.
+            for (account_id, endorsement) in ancestry_endorsements.on_chain_for(chunk_id) {
+                on_chain_endorsements
+                    .entry(endorsement.execution_result_hash.clone())
+                    .or_default()
+                    .insert(account_id, endorsement.signature.clone());
             }
+            let Some(chunk_info) = ancestry_endorsements.uncertified_chunk_info(chunk_id) else {
+                continue;
+            };
             for (execution_result_hash, validator_signatures) in on_chain_endorsements {
-                let endorsement_state =
-                    chunk_validator_assignments.compute_endorsement_state(validator_signatures);
-                if !endorsement_state.is_endorsed {
+                let endorsers =
+                    validator_signatures.keys().map(|account_id| (*account_id).clone()).collect();
+                if !endorsers_certify_chunk(
+                    self.epoch_manager.as_ref(),
+                    &chunk_header,
+                    chunk_info,
+                    block.header().height(),
+                    &endorsers,
+                )
+                .expect("epoch of an uncertified chunk's block is known")
+                {
                     continue;
                 }
 
@@ -636,7 +857,7 @@ impl SpiceCoreReader {
         uncertified_chunks
             .retain(|chunk_info| !newly_certified_chunks.contains(&chunk_info.chunk_id));
         let oldest_uncertified_block_header =
-            find_oldest_uncertified_block_header(&self.chain_store, uncertified_chunks)?;
+            find_oldest_uncertified_block_header(&self.chain_store, &uncertified_chunks)?;
         let new_last_certified =
             if let Some(oldest_uncertified_block_header) = oldest_uncertified_block_header {
                 self.chain_store.get_block_header(oldest_uncertified_block_header.prev_hash())?
@@ -716,14 +937,32 @@ impl SpiceCoreReader {
     }
 }
 
-fn get_uncertified_chunks(
+/// Reads the certified chunk execution result for `(block_hash, shard_id)` from
+/// `DBCol::execution_results`, as written by the spice core writer. Returns
+/// `None` when absent (e.g. the chunk is not yet certified). Does not
+/// special-case genesis; callers that need genesis results should go through
+/// [`SpiceCoreReader`].
+pub(crate) fn get_execution_result_from_store(
+    chain_store: &ChainStoreAdapter,
+    block_hash: &CryptoHash,
+    shard_id: ShardId,
+) -> Option<Arc<ChunkExecutionResult>> {
+    let key = get_execution_results_key(block_hash, shard_id);
+    chain_store.store().caching_get_ser(DBCol::execution_results(), &key)
+}
+
+/// The uncertified chunks as of `block_hash`. Empty for genesis and for pre-spice blocks other
+/// than the last pre-spice block, whose seeded row is returned.
+pub fn get_uncertified_chunks(
     chain_store: &ChainStoreAdapter,
     block_hash: &CryptoHash,
 ) -> Result<Vec<SpiceUncertifiedChunkInfo>, Error> {
-    let block = chain_store.get_block(block_hash)?;
+    let header = chain_store.get_block_header(block_hash)?;
 
-    if block.header().is_genesis() || !block.is_spice_block() {
+    if header.is_genesis() {
         Ok(vec![])
+    } else if !header.is_spice() {
+        Ok(get_uncertified_chunks_of_pre_spice_block(chain_store, block_hash))
     } else {
         let Some(uncertified_chunks) =
             chain_store.store_ref().get_ser(DBCol::uncertified_chunks(), block_hash.as_ref())
@@ -740,67 +979,30 @@ fn get_uncertified_chunks(
 }
 
 /// Uncertified chunks for block should always be saved together with the block itself for spice.
+/// Returns the certification lag: height distance from `block` to the oldest block with
+/// uncertified chunks, 0 when nothing older awaits certification.
 pub fn record_uncertified_chunks_for_block(
     chain_store_update: &mut ChainStoreUpdate,
     epoch_manager: &dyn EpochManagerAdapter,
     block: &Block,
-) -> Result<(), Error> {
-    let block_endorsements: HashMap<(&SpiceChunkId, &AccountId), &SpiceEndorsementCoreStatement> =
-        block
-            .spice_core_statements()
-            .iter_endorsements()
-            .map(|e| ((e.chunk_id(), e.account_id()), e))
-            .collect();
-    let block_execution_results: HashMap<&SpiceChunkId, &ChunkExecutionResult> =
-        block.spice_core_statements().iter_execution_results().collect();
+) -> Result<BlockHeight, Error> {
+    let prev_uncertified_chunks =
+        get_uncertified_chunks(chain_store_update.chain_store(), block.header().prev_hash())?;
+    let uncertified_chunks = advance_uncertified_chunks(
+        chain_store_update.chain_store(),
+        epoch_manager,
+        block,
+        prev_uncertified_chunks,
+    )?;
 
-    let prev_hash = block.header().prev_hash();
-    let mut uncertified_chunks =
-        get_uncertified_chunks(chain_store_update.chain_store(), prev_hash)?;
-    uncertified_chunks
-        .retain(|chunk_info| !block_execution_results.contains_key(&chunk_info.chunk_id));
-    for chunk_info in &mut uncertified_chunks {
-        for account_id in &chunk_info.missing_endorsements {
-            let Some(endorsement_core_statement) =
-                block_endorsements.get(&(&chunk_info.chunk_id, account_id))
-            else {
-                continue;
-            };
-            // By the time of recording block is already validated.
-            let endorsement = endorsement_core_statement.unchecked_to_stored();
-            chunk_info.present_endorsements.push((account_id.clone(), endorsement));
-        }
-
-        chunk_info.missing_endorsements.retain(|account_id| {
-            !block_endorsements.contains_key(&(&chunk_info.chunk_id, account_id))
-        });
-        assert!(
-            !chunk_info.missing_endorsements.is_empty(),
-            "when there are no missing endorsements execution result should be present"
-        );
-    }
-
-    let shard_layout = epoch_manager.get_shard_layout(block.header().epoch_id())?;
-    uncertified_chunks.reserve_exact(shard_layout.num_shards() as usize);
-    for shard_id in shard_layout.shard_ids() {
-        let chunk_validator_assignments = epoch_manager.get_chunk_validator_assignments(
-            block.header().epoch_id(),
-            shard_id,
-            block.header().height(),
-        )?;
-
-        let missing_endorsements = chunk_validator_assignments
-            .assignments()
-            .iter()
-            .map(|(account_id, _)| account_id)
-            .cloned()
-            .collect();
-        uncertified_chunks.push(SpiceUncertifiedChunkInfo {
-            chunk_id: SpiceChunkId { block_hash: *block.hash(), shard_id },
-            missing_endorsements,
-            present_endorsements: Vec::new(),
-        });
-    }
+    // `block`'s own header is not in the store yet while it is being recorded.
+    let older_chunks = uncertified_chunks
+        .iter()
+        .filter(|chunk_info| &chunk_info.chunk_id.block_hash != block.header().hash());
+    let certification_lag =
+        find_oldest_uncertified_block_header(chain_store_update.chain_store(), older_chunks)?
+            .map_or(0, |oldest| block.header().height().saturating_sub(oldest.height()));
+    metrics::BLOCK_SPICE_UNCERTIFIED_CHUNKS.set(uncertified_chunks.len() as i64);
 
     let mut store_update = chain_store_update.chain_store().store_ref().store_update();
     store_update.insert_ser(
@@ -809,7 +1011,232 @@ pub fn record_uncertified_chunks_for_block(
         &uncertified_chunks,
     );
     chain_store_update.merge(store_update);
+
+    Ok(certification_lag)
+}
+
+/// Returns the uncertified chunks `block` leaves behind given its parent's.
+///
+/// Drops the chunks `block` certifies, credits the endorsements it carries against the rest,
+/// then appends its own chunks, one per shard, awaiting that shard's validator assignment.
+fn advance_uncertified_chunks(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block: &Block,
+    prev_uncertified_chunks: Vec<SpiceUncertifiedChunkInfo>,
+) -> Result<Vec<SpiceUncertifiedChunkInfo>, Error> {
+    let block_execution_results: HashMap<&SpiceChunkId, &ChunkExecutionResult> =
+        block.spice_core_statements().iter_execution_results().collect();
+    let mut block_endorsements: HashMap<
+        &SpiceChunkId,
+        HashMap<&AccountId, &SpiceEndorsementCoreStatement>,
+    > = HashMap::new();
+    for endorsement in block.spice_core_statements().iter_endorsements() {
+        block_endorsements
+            .entry(endorsement.chunk_id())
+            .or_default()
+            .insert(endorsement.account_id(), endorsement);
+    }
+
+    let prev_hash = block.header().prev_hash();
+    let mut uncertified_chunks = prev_uncertified_chunks;
+    // A pre-spice parent is a last pre-spice block, whose own postprocessing seeded its
+    // row with one entry per shard. An empty row means the parent was committed without
+    // the seeding; recording on top of it would leave its chunks uncertified for good.
+    let prev_header = chain_store.get_block_header(prev_hash)?;
+    if !prev_header.is_genesis() && !prev_header.is_spice() && uncertified_chunks.is_empty() {
+        return Err(Error::Other(format!(
+            "missing seeded uncertified chunks of last pre-spice block {prev_hash}"
+        )));
+    }
+    uncertified_chunks
+        .retain(|chunk_info| !block_execution_results.contains_key(&chunk_info.chunk_id));
+    for chunk_info in &mut uncertified_chunks {
+        let chunk_endorsements = block_endorsements.get(&chunk_info.chunk_id);
+        for account_id in &chunk_info.missing_endorsements {
+            let Some(endorsement) = chunk_endorsements.and_then(|e| e.get(account_id)) else {
+                continue;
+            };
+            // By the time of recording block is already validated.
+            chunk_info
+                .present_endorsements
+                .push((account_id.clone(), endorsement.unchecked_to_stored()));
+        }
+        chunk_info
+            .missing_endorsements
+            .retain(|account_id| !chunk_endorsements.is_some_and(|e| e.contains_key(account_id)));
+        // A fallback-only chunk never certifies by its designated assignment, so it may hold every
+        // designated endorsement and stay uncertified.
+        if chunk_info.missing_endorsements.is_empty()
+            && !is_fallback_only_chunk(
+                epoch_manager,
+                chain_store.get_block_header(&chunk_info.chunk_id.block_hash)?.as_ref(),
+                chunk_info.chunk_id.shard_id,
+            )?
+        {
+            tracing::warn!(
+                target: "spice_core",
+                chunk_id = ?chunk_info.chunk_id,
+                "designated endorsements are split between execution results, none reached the certification threshold"
+            );
+            byzantine_assert!(false);
+        }
+
+        // Record non-designated endorsements (not in the designated assignment, so not tracked
+        // above) for the all-stake fallback.
+        let Some(chunk_endorsements) = chunk_endorsements else {
+            continue;
+        };
+        let on_chain: HashSet<AccountId> = chunk_info
+            .all_present_endorsements()
+            .map(|(account_id, _)| account_id.clone())
+            .collect();
+        for (account_id, endorsement) in chunk_endorsements {
+            if on_chain.contains(*account_id) {
+                continue;
+            }
+            chunk_info
+                .present_fallback_endorsements
+                .push(((*account_id).clone(), endorsement.unchecked_to_stored()));
+        }
+    }
+
+    // A chunk's parent is certified exactly when the chunk's block is the oldest still-uncertified
+    // one, so its designated validators can act from this block on. Computed before this block's
+    // own chunks are added: they are the oldest only when nothing carries over, and this block's
+    // header is not in the store yet.
+    let oldest_uncertified_header =
+        find_oldest_uncertified_block_header(chain_store, &uncertified_chunks)?;
+    let oldest_uncertified_block_hash =
+        oldest_uncertified_header.map_or_else(|| *block.hash(), |header| *header.hash());
+
+    let shard_layout = epoch_manager.get_shard_layout(block.header().epoch_id())?;
+    uncertified_chunks.reserve_exact(shard_layout.num_shards() as usize);
+    for shard_id in shard_layout.shard_ids() {
+        uncertified_chunks.push(new_uncertified_chunk_info(
+            epoch_manager,
+            block.header(),
+            shard_id,
+            /*certifiable_since_height=*/ None,
+        )?);
+    }
+
+    for chunk_info in &mut uncertified_chunks {
+        if chunk_info.certifiable_since_height.is_none()
+            && chunk_info.chunk_id.block_hash == oldest_uncertified_block_hash
+        {
+            chunk_info.certifiable_since_height = Some(block.header().height());
+        }
+    }
+
+    Ok(uncertified_chunks)
+}
+
+/// Records `block`'s uncertified chunks by advancing its parent's, for a block this node never
+/// processed but whose parent's row is already recorded.
+pub(crate) fn record_uncertified_chunks_by_advancing(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block: &Block,
+) -> Result<(), Error> {
+    let block_hash = block.header().hash();
+    if chain_store.store_ref().exists(DBCol::uncertified_chunks(), block_hash.as_ref()) {
+        return Ok(());
+    }
+    let prev_uncertified_chunks = get_uncertified_chunks(chain_store, block.header().prev_hash())?;
+    let uncertified_chunks =
+        advance_uncertified_chunks(chain_store, epoch_manager, block, prev_uncertified_chunks)?;
+    let mut store_update = chain_store.store().store_update();
+    store_update.insert_ser(DBCol::uncertified_chunks(), block_hash.as_ref(), &uncertified_chunks);
+    store_update.commit();
     Ok(())
+}
+
+/// Computes the uncertified chunks of `block_hash` from the block bodies since the last block
+/// certified as of it, without its parent's uncertified chunks, and records them.
+pub(crate) fn record_uncertified_chunks_by_replaying_certification_window(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_hash: &CryptoHash,
+) -> Result<(), Error> {
+    let header = chain_store.get_block_header(block_hash)?;
+    if header.is_genesis() || !header.is_spice() {
+        return Ok(());
+    }
+    if chain_store.store_ref().exists(DBCol::uncertified_chunks(), block_hash.as_ref()) {
+        return Ok(());
+    }
+    let uncertified_chunks =
+        compute_uncertified_chunks_from_bodies(chain_store, epoch_manager, block_hash)?;
+    let mut store_update = chain_store.store().store_update();
+    store_update.insert_ser(DBCol::uncertified_chunks(), block_hash.as_ref(), &uncertified_chunks);
+    store_update.commit();
+    Ok(())
+}
+
+fn compute_uncertified_chunks_from_bodies(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_hash: &CryptoHash,
+) -> Result<Vec<SpiceUncertifiedChunkInfo>, Error> {
+    let window = match certification_window(chain_store, epoch_manager, block_hash)? {
+        CertificationWindow::Complete(window) => window,
+        CertificationWindow::MissingBody { missing, .. } => {
+            return Err(Error::Other(format!(
+                "missing the body of block {missing} in the certification window of {block_hash}"
+            )));
+        }
+    };
+    let uncertified_blocks_window = window
+        .iter()
+        .rev()
+        .map(|hash| chain_store.get_block(hash))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let Some(first) = uncertified_blocks_window.first() else {
+        return Err(Error::Other(String::from("Empty uncertified blocks window")));
+    };
+    let prev_to_window = chain_store.get_block_header(first.header().prev_hash())?;
+
+    let mut uncertified_chunks = if prev_to_window.is_genesis() {
+        Vec::new()
+    } else if !prev_to_window.is_spice() {
+        boundary_uncertified_chunks(epoch_manager, &prev_to_window)?
+    } else {
+        uncertified_chunks_before_window(chain_store, epoch_manager, &uncertified_blocks_window)?
+    };
+
+    for block in &uncertified_blocks_window {
+        uncertified_chunks =
+            advance_uncertified_chunks(chain_store, epoch_manager, block, uncertified_chunks)?;
+    }
+
+    Ok(uncertified_chunks)
+}
+
+/// The chunks still uncertified as of the block before `window`: the ones the window's bodies
+/// certify that belong to older blocks, with no endorsements credited. A stand-in for that block's
+/// row, so that replaying the window sets `certifiable_since_height` right.
+fn uncertified_chunks_before_window(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    window: &[Arc<Block>],
+) -> Result<Vec<SpiceUncertifiedChunkInfo>, Error> {
+    let window_hashes: HashSet<&CryptoHash> = window.iter().map(|block| block.hash()).collect();
+
+    window
+        .iter()
+        .flat_map(|block| block.spice_core_statements().iter_execution_results())
+        .filter(|(chunk_id, _)| !window_hashes.contains(&chunk_id.block_hash))
+        .map(|(chunk_id, _)| {
+            new_uncertified_chunk_info(
+                epoch_manager,
+                chain_store.get_block_header(&chunk_id.block_hash)?.as_ref(),
+                chunk_id.shard_id,
+                /*certifiable_since_height=*/ None,
+            )
+        })
+        .collect()
 }
 
 /// Adds `src` into `dst` element-wise, erroring on overflow. `src` may be empty
@@ -1004,9 +1431,9 @@ pub fn record_spice_endorsement_stats_for_block(
     Ok(())
 }
 
-fn find_oldest_uncertified_block_header(
+fn find_oldest_uncertified_block_header<'a>(
     chain_store: &ChainStoreAdapter,
-    uncertified_chunks: Vec<SpiceUncertifiedChunkInfo>,
+    uncertified_chunks: impl IntoIterator<Item = &'a SpiceUncertifiedChunkInfo>,
 ) -> Result<Option<Arc<BlockHeader>>, Error> {
     let uncertified_block_hashes: HashSet<_> =
         uncertified_chunks.into_iter().map(|chunk_info| chunk_info.chunk_id.block_hash).collect();
@@ -1045,12 +1472,13 @@ pub fn get_last_certified_block_header(
     block_hash: &CryptoHash,
 ) -> Result<Arc<BlockHeader>, Error> {
     let uncertified_chunks = get_uncertified_chunks(chain_store, block_hash)?;
-    let oldest_uncertified = find_oldest_uncertified_block_header(chain_store, uncertified_chunks)?;
+    let oldest_uncertified =
+        find_oldest_uncertified_block_header(chain_store, &uncertified_chunks)?;
     if let Some(header) = oldest_uncertified {
         Ok(chain_store.get_block_header(header.prev_hash())?)
     } else {
         // No uncertified-chunks tracking means the block has nothing to
-        // certify: genesis, or a pre-spice block at the activation
+        // certify: genesis, or a pre-spice block below the activation
         // boundary. Both are fully certified by definition.
         let header = chain_store.get_block_header(block_hash)?;
         debug_assert!(
@@ -1058,5 +1486,84 @@ pub fn get_last_certified_block_header(
             "post-genesis spice blocks should always have uncertified chunks"
         );
         Ok(header)
+    }
+}
+
+/// An entry for `header`'s chunk of `shard_id` with no endorsements credited yet: every
+/// endorsement its validator assignment designates is missing.
+pub(crate) fn new_uncertified_chunk_info(
+    epoch_manager: &dyn EpochManagerAdapter,
+    header: &BlockHeader,
+    shard_id: ShardId,
+    certifiable_since_height: Option<BlockHeight>,
+) -> Result<SpiceUncertifiedChunkInfo, Error> {
+    let chunk_validator_assignments = epoch_manager.get_chunk_validator_assignments(
+        header.epoch_id(),
+        shard_id,
+        header.height(),
+    )?;
+    Ok(SpiceUncertifiedChunkInfo {
+        chunk_id: SpiceChunkId { block_hash: *header.hash(), shard_id },
+        missing_endorsements: chunk_validator_assignments
+            .assignments()
+            .iter()
+            .map(|(account_id, _)| account_id)
+            .cloned()
+            .collect(),
+        present_endorsements: Vec::new(),
+        present_fallback_endorsements: Vec::new(),
+        certifiable_since_height,
+    })
+}
+
+/// The blocks whose bodies the uncertified chunks of a block are computed from, newest first.
+#[derive(Debug)]
+pub(crate) enum CertificationWindow {
+    /// Every block of the window has its body in the store.
+    Complete(Vec<CryptoHash>),
+    /// The walk stopped at `missing`, whose body is not in the store. `known` are the blocks above it.
+    MissingBody { known: Vec<CryptoHash>, missing: CryptoHash },
+}
+
+/// The certification window of `block_hash`: `block_hash` back to, excluding, the first ancestor
+/// whose chunks the window's bodies all certify, or a genesis or pre-spice block.
+/// Empty for a genesis or pre-spice `block_hash`.
+pub(crate) fn certification_window(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_hash: &CryptoHash,
+) -> Result<CertificationWindow, Error> {
+    let header = chain_store.get_block_header(block_hash)?;
+    if header.is_genesis() || !header.is_spice() {
+        return Ok(CertificationWindow::Complete(Vec::new()));
+    }
+
+    let mut known = Vec::new();
+    let mut certified: HashSet<SpiceChunkId> = HashSet::new();
+    let mut next_hash = *block_hash;
+
+    loop {
+        let block = match chain_store.get_block(&next_hash) {
+            Ok(block) => block,
+            Err(Error::DBNotFoundErr(_)) => {
+                return Ok(CertificationWindow::MissingBody { known, missing: next_hash });
+            }
+            Err(err) => return Err(err),
+        };
+        known.push(next_hash);
+        certified.extend(
+            block.spice_core_statements().iter_execution_results().map(|(id, _)| id.clone()),
+        );
+        next_hash = *block.header().prev_hash();
+
+        let candidate = chain_store.get_block_header(&next_hash)?;
+        if candidate.is_genesis()
+            || !candidate.is_spice()
+            || epoch_manager.get_shard_layout(candidate.epoch_id())?.shard_ids().all(|shard_id| {
+                certified.contains(&SpiceChunkId { block_hash: next_hash, shard_id })
+            })
+        {
+            return Ok(CertificationWindow::Complete(known));
+        }
     }
 }

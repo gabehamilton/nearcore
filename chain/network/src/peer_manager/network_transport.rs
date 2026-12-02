@@ -1,3 +1,4 @@
+use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::PeerInfo;
 use crate::tcp;
 use crate::types::{PeerMessage, ReasonForBan};
@@ -22,6 +23,24 @@ pub trait NetworkTransport: Send + Sync + 'static {
     /// Returns true if the message was enqueued; false if not connected.
     fn send_message(&self, tier: tcp::Tier, peer_id: PeerId, msg: Arc<PeerMessage>) -> bool;
 
+    /// Like `send_message`, but the caller has already reserved bytes
+    /// against the global outgoing-queue limiter (e.g. before producing a
+    /// state-sync or epoch-sync response). The permit is shrunk to the
+    /// actual serialized size and released when the frame drains. Returns
+    /// false if the peer isn't connected; the permit is dropped in that case.
+    fn send_message_with_permit(
+        &self,
+        tier: tcp::Tier,
+        peer_id: PeerId,
+        msg: Arc<PeerMessage>,
+        permit: OutgoingPermit,
+    ) -> bool {
+        // Default impl ignores the permit and falls back to plain send_message.
+        // TestLoopTransport overrides this if it needs to track permits.
+        let _ = permit;
+        self.send_message(tier, peer_id, msg)
+    }
+
     /// Broadcast a message to all connected TIER2 peers. T1 and T3 do
     /// not have broadcast semantics. Must be synchronous (enqueue-only)
     /// — stop_actor calls this and is itself synchronous.
@@ -39,9 +58,16 @@ pub trait NetworkTransport: Send + Sync + 'static {
         ConnectHandle::noop()
     }
 
-    /// Close a connection to a peer.
-    /// ban_reason: None = graceful disconnect, Some = ban.
-    fn disconnect_peer(&self, _peer_id: &PeerId, _ban_reason: Option<ReasonForBan>) {}
+    /// Closes the connection to a peer on the given tier.
+    fn disconnect_peer(&self, _tier: tcp::Tier, _peer_id: &PeerId) {}
+
+    /// Closes the connections to a peer on every tier, with `ban_reason`
+    /// as the closing reason.
+    fn ban_peer(&self, _peer_id: &PeerId, _ban_reason: ReasonForBan) {}
+
+    /// Close the Tier3 connections on which nothing has been sent or received for longer than
+    /// `idle_timeout`.
+    fn stop_idle_tier3_connections(&self, _now: time::Instant, _idle_timeout: time::Duration) {}
 
     /// Graceful shutdown.
     fn shutdown(&self) {}
@@ -50,7 +76,7 @@ pub trait NetworkTransport: Send + Sync + 'static {
     /// capacity checks. Read-only, no side effects.
     ///
     /// Production: reads Pool snapshots and Connection atomics.
-    /// Testloop: returns default (0 pending, empty peer_stats).
+    /// Testloop: returns default (0 pending, empty tier2_peer_stats).
     fn transport_info(&self) -> TransportInfo {
         TransportInfo::default()
     }
@@ -66,7 +92,7 @@ pub struct TransportInfo {
     /// Per-peer transport stats keyed by peer_id. Only data that lives
     /// on the transport layer (bandwidth rates, timing). Business logic
     /// metadata (block_info, archival, etc.) is on ConnectedPeerState.
-    pub peer_stats: HashMap<PeerId, PeerTransportStats>,
+    pub tier2_peer_stats: HashMap<PeerId, PeerTransportStats>,
 }
 
 /// Per-peer transport-level stats (read-only, no side effects).

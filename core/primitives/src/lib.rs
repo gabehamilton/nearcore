@@ -8,6 +8,7 @@ pub use near_primitives_core::global_contract;
 pub use near_primitives_core::hash;
 pub use near_primitives_core::num_rational;
 pub use near_primitives_core::serialize;
+pub use near_primitives_core::universal_account_id;
 
 pub mod action;
 pub mod bandwidth_scheduler;
@@ -22,6 +23,7 @@ pub mod epoch_info;
 pub mod epoch_manager;
 pub mod epoch_sync;
 pub mod errors;
+pub mod fees;
 pub mod genesis;
 pub mod merkle;
 pub mod network;
@@ -49,6 +51,9 @@ pub mod transaction;
 pub mod trie_key;
 pub mod trie_split;
 pub mod types;
+pub mod universal_state_init;
+#[cfg(feature = "test_utils")]
+pub mod universal_state_init_vectors;
 pub mod upgrade_schedule;
 pub mod utils;
 pub mod validator_mandates;

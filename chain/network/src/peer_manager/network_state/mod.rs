@@ -1,13 +1,13 @@
 use crate::accounts_data::{AccountDataCache, AccountDataError};
-use crate::announce_accounts::AnnounceAccountCache;
 use crate::client::{
     BlockApproval, BlockHeadersRequest, BlockHeadersResponse, BlockRequest, BlockResponse,
     ChunkEndorsementMessage, ClientSenderForNetwork, EpochSyncRequestMessage,
     EpochSyncResponseMessage, OptimisticBlockMessage, ProcessTxRequest,
-    SpiceChunkEndorsementMessage, StateRequestHeader, StateRequestPart, StateResponse,
-    StateResponseReceived, TxStatusRequest, TxStatusResponse,
+    SpiceChunkEndorsementMessage, StateRequestUpdate, StateRequestUpdateMessage, TxStatusRequest,
+    TxStatusResponse,
 };
 use crate::concurrency::demux;
+use crate::concurrency::outgoing_queue_limiter::OutgoingQueueLimiter;
 use crate::config;
 use crate::network_protocol::{
     Edge, EdgeState, PartialEdgeInfo, PeerIdOrHash, PeerInfo, PeerMessage, RawRoutedMessage,
@@ -23,13 +23,15 @@ use crate::peer_manager::network_transport::NetworkTransport;
 use crate::peer_manager::peer_manager_actor::Event;
 use crate::peer_manager::peer_store;
 use crate::private_messages::RegisterPeerError;
-use crate::routing::route_back_cache::RouteBackCache;
+use crate::public_addr;
+use crate::recv_permit::RecvMessagePermit;
+use crate::routing::route_back_cache::{ExpectedResponse, RouteBackCache};
 use crate::shards_manager::ShardsManagerRequestFromNetwork;
 use crate::snapshot_hosts::{SnapshotHostInfoError, SnapshotHostsCache};
 use crate::spice::data_distribution::{
     SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
     SpiceContractCodeResponseMessage, SpiceDataDistributorSenderForNetwork,
-    SpiceIncomingPartialData,
+    SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use crate::state_witness::{
     ChunkContractAccessesMessage, ChunkStateWitnessAckMessage, ContractCodeRequestMessage,
@@ -47,6 +49,7 @@ use crate::types::{
 };
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use forwarded_txs::ForwardedTxCounters;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::{CanSend, CanSendAsync, Sender};
 use near_async::{new_owned_future_spawner, time};
@@ -54,14 +57,16 @@ use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
-use near_primitives::types::AccountId;
+use near_primitives::state_sync::PartOrHeader;
+use near_primitives::types::{AccountId, ShardId};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use tokio::sync::Semaphore;
 
+mod forwarded_txs;
 mod routing;
 mod tier1;
 
@@ -83,6 +88,16 @@ pub(crate) const RECONNECT_ATTEMPT_INTERVAL: time::Duration = time::Duration::se
 /// Tier2, we expect the peer to open an inbound Tier3 connection within this window. Entries
 /// older than this are cleaned up periodically.
 pub(crate) const PENDING_TIER3_REQUEST_TIMEOUT: time::Duration = time::Duration::seconds(60);
+
+/// Number of permits in the incoming semaphore - set to 1GB, meaning that neard will handle at most
+/// 1GB of incoming messages at the same time.
+pub(crate) const INCOMING_SEMAPHORE_PERMITS: usize = 1_000_000_000;
+
+/// Number of bytes reserved for the epoch sync response
+pub(crate) const EPOCH_SYNC_RESPONSE_BYTES: usize = 300 * 1024 * 1024;
+
+// Number of bytes reserved for the state sync response
+pub(crate) const STATE_SYNC_RESPONSE_BYTES: usize = 30 * 1024 * 1024;
 
 impl WhitelistNode {
     pub fn from_peer_info(pi: &PeerInfo) -> anyhow::Result<Self> {
@@ -137,10 +152,10 @@ pub(crate) struct NetworkState {
 
     /// AccountsData for TIER1 accounts.
     pub accounts_data: Arc<AccountDataCache>,
-    /// AnnounceAccounts mapping TIER1 account ids to peer ids.
-    pub account_announcements: Arc<AnnounceAccountCache>,
-    /// The public IP of this node; available after connecting to any one peer.
-    pub my_public_addr: Arc<RwLock<Option<std::net::SocketAddr>>>,
+    /// The public address of this node, to which hosts connect to deliver state sync
+    /// responses. Either `tier3_public_addr` from the config, or the result of the vote
+    /// over the IPs reported by TIER2 peers, see `refresh_my_public_addr`.
+    pub my_public_addr: Arc<RwLock<Option<SocketAddr>>>,
     /// Peer store that provides read/write access to peers.
     pub peer_store: peer_store::PeerStore,
     /// Information about state snapshots hosted by network peers.
@@ -163,14 +178,28 @@ pub(crate) struct NetworkState {
     /// TODO(gprusak): consider removing it altogether.
     pub tier1_route_back: Mutex<RouteBackCache>,
 
-    /// Shared counter across all PeerActors, which counts number of `RoutedMessageBody::ForwardTx`
+    /// Shared counters across all PeerActors, which count the `RoutedMessageBody::ForwardTx`
     /// messages since last block.
-    pub txns_since_last_block: AtomicUsize,
+    pub(crate) forwarded_txs: ForwardedTxCounters,
 
     /// Peers from which we expect an inbound Tier3 connection, because we sent them a state
     /// sync request over Tier2. Maps peer_id to the time the request was sent. Entries are
     /// cleaned up after PENDING_TIER3_REQUEST_TIMEOUT.
     pub pending_tier3_requests: DashMap<PeerId, time::Instant>,
+
+    /// State requests to snapshot hosts which are waiting for a Tier3 connection to the host to
+    /// be opened, by host. They are sent once the connection is ready, or dropped if it fails.
+    pub queued_tier3_requests: Mutex<HashMap<PeerId, Vec<(ShardId, CryptoHash, PartOrHeader)>>>,
+
+    // Semaphore which limits the total size of incoming messages being handled at the same time.
+    // Before reading a message into memory, we acquire a number of permits that's equal to the
+    // message size. Limits total memory usage.
+    pub incoming_message_semaphore: Arc<Semaphore>,
+
+    /// Caps total bytes sitting in outgoing queues across all connections.
+    /// Permits are acquired when frames are enqueued and released as frames
+    /// drain to the socket.
+    pub(crate) outgoing_queue_limiter: OutgoingQueueLimiter,
 
     /// Whitelisted nodes, which are allowed to connect even if the connection limit has been
     /// reached.
@@ -206,6 +235,7 @@ impl EdgesWithSource {
 /// Action to take after processing an incoming routed message.
 /// Returned by `NetworkState::process_incoming_routed` for the caller
 /// (PeerActor or TestLoopTransport) to execute.
+#[derive(Debug)]
 pub(crate) enum RoutedAction {
     /// Message is for us — caller should handle (Ping/Pong synchronously,
     /// others via `handle_peer_message`).
@@ -263,7 +293,6 @@ impl From<&connection::Connection> for PeerDisconnectInfo {
 impl NetworkState {
     pub fn new(
         clock: &time::Clock,
-        future_spawner: &dyn FutureSpawner,
         store: store::Store,
         peer_store: peer_store::PeerStore,
         config: config::VerifiedConfig,
@@ -277,8 +306,17 @@ impl NetworkState {
         spice_data_distributor_adapter: SpiceDataDistributorSenderForNetwork,
         spice_core_writer_adapter: Sender<SpiceChunkEndorsementMessage>,
     ) -> Self {
+        // The demux loop must run on a runtime that outlives every caller of
+        // add_edges(): a call into a demux whose loop task died with its runtime
+        // pends forever on the response, and a caller like on_peer_disconnected
+        // then pins NetworkState (and the store) past shutdown. ops_spawner has
+        // exactly the right lifetime: it is stopped when NetworkState drops.
+        let ops_spawner = new_owned_future_spawner("NetworkState ops");
+        let add_edges_demux =
+            demux::Demux::new(config.routing_table_update_rate_limit, &*ops_spawner);
         Self {
-            ops_spawner: new_owned_future_spawner("NetworkState ops"),
+            ops_spawner,
+            add_edges_demux,
             graph: crate::routing::Graph::new(
                 clock.clone(),
                 crate::routing::GraphConfig {
@@ -303,28 +341,28 @@ impl NetworkState {
             my_public_addr: Arc::new(RwLock::new(config.tier3_public_addr)),
             peer_store,
             snapshot_hosts: Arc::new(SnapshotHostsCache::new(config.snapshot_hosts.clone())),
-            connection_store: connection_store::ConnectionStore::new(store.clone()).unwrap(),
+            connection_store: connection_store::ConnectionStore::new(store),
             pending_reconnect: Mutex::new(Vec::<PeerInfo>::new()),
-            accounts_data: Arc::new(AccountDataCache::new()),
-            account_announcements: Arc::new(AnnounceAccountCache::new(store)),
+            accounts_data: Arc::new(AccountDataCache::new(config.transition)),
             tier2_route_back: Mutex::new(RouteBackCache::default()),
             tier1_route_back: Mutex::new(RouteBackCache::default()),
             recent_routed_messages: Mutex::new(lru::LruCache::new(
                 NonZeroUsize::new(RECENT_ROUTED_MESSAGES_CACHE_SIZE).unwrap(),
             )),
-            txns_since_last_block: AtomicUsize::new(0),
+            forwarded_txs: ForwardedTxCounters::default(),
             pending_tier3_requests: DashMap::new(),
-            whitelist_nodes,
-            add_edges_demux: demux::Demux::new(
-                config.routing_table_update_rate_limit,
-                future_spawner,
+            queued_tier3_requests: Mutex::new(HashMap::new()),
+            outgoing_queue_limiter: OutgoingQueueLimiter::new(
+                config.outgoing_queue_limiter_capacity_bytes,
             ),
+            whitelist_nodes,
             set_chain_info_mutex: Mutex::new(()),
             config,
             created_at: clock.now(),
             tier1_advertise_proxies_mutex: tokio::sync::Mutex::new(()),
             spice_data_distributor_adapter,
             spice_core_writer_adapter,
+            incoming_message_semaphore: Arc::new(Semaphore::new(INCOMING_SEMAPHORE_PERMITS)),
         }
     }
 
@@ -349,8 +387,8 @@ impl NetworkState {
         rx
     }
 
-    /// Stops peer instance if it is still connected,
-    /// and then mark peer as banned in the peer store.
+    /// Marks the peer as banned in the peer store and closes the peer's
+    /// connections on every tier.
     pub fn disconnect_and_ban(
         &self,
         clock: &time::Clock,
@@ -358,13 +396,8 @@ impl NetworkState {
         ban_reason: ReasonForBan,
         transport: &dyn NetworkTransport,
     ) {
-        if self.peers.is_connected_on_tier(peer_id, tcp::Tier::T2) {
-            transport.disconnect_peer(peer_id, Some(ban_reason));
-        } else {
-            if let Err(err) = self.peer_store.peer_ban(clock, peer_id, ban_reason) {
-                tracing::debug!(target: "network", ?err, "failed to save peer data");
-            }
-        }
+        self.peer_store.peer_ban(clock, peer_id, ban_reason);
+        transport.ban_peer(peer_id, ban_reason);
     }
 
     /// is_peer_whitelisted checks whether a peer is a whitelisted node.
@@ -454,19 +487,6 @@ impl NetworkState {
                 if !edge.verify() {
                     return Err(RegisterPeerError::InvalidEdge);
                 }
-                if info.peer_type == PeerType::Inbound {
-                    // Reject inbound Tier3 connections that don't correspond to a
-                    // state sync request we sent. We check without removing so that
-                    // the entry remains valid for the full timeout window — the peer
-                    // may need to open additional T3 connections (e.g. if the first
-                    // was idle-closed before a later response is ready).
-                    //
-                    // Edge verification is done first so that a spoofed peer_id with
-                    // an invalid edge cannot influence the pending-request lookup.
-                    if !self.pending_tier3_requests.contains_key(&peer_info.id) {
-                        return Err(RegisterPeerError::UnexpectedTier3Connection);
-                    }
-                }
             }
         }
         Ok(())
@@ -498,6 +518,7 @@ impl NetworkState {
                 owned_account_key: account_key,
                 peer_type: info.peer_type,
                 established_time: info.established_time,
+                my_reported_ip: None,
             },
         );
         if tier == tcp::Tier::T2 {
@@ -545,6 +566,8 @@ impl NetworkState {
         if info.tier == tcp::Tier::T2 {
             self.accounts_data_demuxes.lock().remove(&info.peer_info.id);
             self.snapshot_hosts_demuxes.lock().remove(&info.peer_info.id);
+            // The IP reported by the peer no longer counts.
+            self.refresh_my_public_addr();
 
             let peer_id = info.peer_info.id.clone();
 
@@ -565,13 +588,7 @@ impl NetworkState {
             }
 
             // Save the fact that we are disconnecting to the PeerStore.
-            let res = match &reason {
-                ClosingReason::Ban(ban_reason) => {
-                    self.peer_store.peer_ban(clock, &info.peer_info.id, *ban_reason)
-                }
-                _ => self.peer_store.peer_disconnected(clock, &info.peer_info.id),
-            };
-            if let Err(err) = res {
+            if let Err(err) = self.peer_store.peer_disconnected(clock, &info.peer_info.id) {
                 tracing::debug!(target: "network", ?err, "failed to save peer data");
             }
 
@@ -624,6 +641,37 @@ impl NetworkState {
                 return;
             }
         }
+    }
+
+    /// The reply the node will accept for a request it is about to send, recorded on the
+    /// route back entry so the answer can be matched against it. `None` when the request
+    /// names no single responder, which leaves the entry unbound as before.
+    fn expected_response_for_own_request(&self, msg: &RoutedMessage) -> Option<ExpectedResponse> {
+        let kind = msg.body().requested_response_kind()?;
+        let PeerIdOrHash::PeerId(responder) = msg.target() else {
+            return None;
+        };
+        Some(ExpectedResponse { responder: responder.clone(), kind })
+    }
+
+    /// Why a routed response is not an answer to a request this node sent, or `None` when it
+    /// is. The route back hash alone does not say that much: `build_hash` covers only the
+    /// target, the author and the body, so any peer that can guess those can address a
+    /// response to it, and one hash serves every request kind.
+    fn unsolicited_response_reason(&self, msg: &RoutedMessage) -> Option<&'static str> {
+        let PeerIdOrHash::Hash(hash) = msg.target() else {
+            return Some("addressed to our peer id instead of a route back hash");
+        };
+        let Some(expected) = self.tier2_route_back.lock().expected_response(hash).cloned() else {
+            return Some("no request of ours is recorded for the route back hash");
+        };
+        if msg.body().response_kind() != Some(expected.kind) {
+            return Some("the recorded request asks for a response of another kind");
+        }
+        if msg.author() != &expected.responder {
+            return Some("not signed by the peer the request was sent to");
+        }
+        None
     }
 
     /// Determine if the given target is referring to us.
@@ -721,7 +769,13 @@ impl NetworkState {
                     // Remember if we expect a response for this message.
                     if *msg.author() == my_peer_id && msg.expect_response() {
                         tracing::trace!(target: "network", ?msg, "initiate route back");
-                        self.tier2_route_back.lock().insert(clock, msg.hash(), my_peer_id);
+                        let expected_response = self.expected_response_for_own_request(&msg);
+                        self.tier2_route_back.lock().insert(
+                            clock,
+                            msg.hash(),
+                            my_peer_id,
+                            expected_response,
+                        );
                     }
                     return transport.send_message(
                         tcp::Tier::T2,
@@ -789,6 +843,7 @@ impl NetworkState {
                     my_peer_id,
                     hash,
                     msg.body_owned(),
+                    RecvMessagePermit::none(),
                 )
                 .await;
             });
@@ -827,15 +882,8 @@ impl NetworkState {
             .flat_map(|keys| keys.iter())
             .find_map(|key| accounts_data.data.get(key))
             .map(|data| data.peer_id.clone());
-        // Find the target peer_id:
-        // - first look it up in self.accounts_data
-        // - if missing, fall back to lookup in self.graph.routing_table
-        // We want to deprecate self.graph.routing_table.account_owner in the next release.
         let target = if let Some(peer_id) = peer_id_from_account_data {
-            metrics::ACCOUNT_TO_PEER_LOOKUPS.with_label_values(&["AccountData"]).inc();
-            peer_id
-        } else if let Some(peer_id) = self.account_announcements.get_account_owner(account_id) {
-            metrics::ACCOUNT_TO_PEER_LOOKUPS.with_label_values(&["AnnounceAccount"]).inc();
+            metrics::ACCOUNT_TO_PEER_LOOKUPS.inc();
             peer_id
         } else {
             // TODO(MarX, #1369): Message is dropped here. Define policy for this case.
@@ -846,7 +894,6 @@ impl NetworkState {
                    ?msg,
                    err = "unknown account",
             );
-            tracing::trace!(target: "network", known_peers = ?self.account_announcements.get_accounts_keys());
             return false;
         };
 
@@ -866,6 +913,7 @@ impl NetworkState {
         prev_hop: PeerId,
         msg_hash: CryptoHash,
         body: TieredMessageBody,
+        recv_permit: RecvMessagePermit,
     ) -> Option<TieredMessageBody> {
         match body {
             TieredMessageBody::T1(body) => match *body {
@@ -877,33 +925,43 @@ impl NetworkState {
                     None
                 }
                 T1MessageBody::VersionedPartialEncodedChunk(chunk) => {
-                    self.shards_manager_adapter
-                        .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(*chunk));
+                    self.shards_manager_adapter.send(
+                        ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(
+                            *chunk,
+                            recv_permit,
+                        ),
+                    );
                     None
                 }
                 T1MessageBody::PartialEncodedChunkForward(msg) => {
                     self.shards_manager_adapter.send(
-                        ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(msg),
+                        ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(
+                            msg,
+                            recv_permit,
+                        ),
                     );
                     None
                 }
                 T1MessageBody::PartialEncodedStateWitness(witness) => {
                     self.partial_witness_adapter
-                        .send(PartialEncodedStateWitnessMessage(witness.into()));
+                        .send(PartialEncodedStateWitnessMessage(witness.into(), recv_permit));
                     None
                 }
                 T1MessageBody::PartialEncodedStateWitnessForward(witness) => {
-                    self.partial_witness_adapter
-                        .send(PartialEncodedStateWitnessForwardMessage(witness.into()));
+                    self.partial_witness_adapter.send(PartialEncodedStateWitnessForwardMessage(
+                        witness.into(),
+                        recv_permit,
+                    ));
                     None
                 }
                 T1MessageBody::VersionedPartialEncodedStateWitness(witness) => {
-                    self.partial_witness_adapter.send(PartialEncodedStateWitnessMessage(witness));
+                    self.partial_witness_adapter
+                        .send(PartialEncodedStateWitnessMessage(witness, recv_permit));
                     None
                 }
                 T1MessageBody::VersionedPartialEncodedStateWitnessForward(witness) => {
                     self.partial_witness_adapter
-                        .send(PartialEncodedStateWitnessForwardMessage(witness));
+                        .send(PartialEncodedStateWitnessForwardMessage(witness, recv_permit));
                     None
                 }
                 T1MessageBody::VersionedChunkEndorsement(endorsement) => {
@@ -911,43 +969,48 @@ impl NetworkState {
                     None
                 }
                 T1MessageBody::ChunkContractAccesses(accesses) => {
-                    self.partial_witness_adapter.send(ChunkContractAccessesMessage(accesses));
+                    self.partial_witness_adapter
+                        .send(ChunkContractAccessesMessage(accesses, recv_permit));
                     None
                 }
                 T1MessageBody::ContractCodeRequest(request) => {
-                    self.partial_witness_adapter.send(ContractCodeRequestMessage(request));
+                    self.partial_witness_adapter
+                        .send(ContractCodeRequestMessage(request, recv_permit));
                     None
                 }
                 T1MessageBody::ContractCodeResponse(response) => {
-                    self.partial_witness_adapter.send(ContractCodeResponseMessage(response));
+                    self.partial_witness_adapter
+                        .send(ContractCodeResponseMessage(response, recv_permit));
                     None
                 }
                 T1MessageBody::SpicePartialData(spice_partial_data) => {
                     self.spice_data_distributor_adapter
-                        .send(SpiceIncomingPartialData { data: spice_partial_data });
+                        .send(SpiceIncomingPartialData { data: spice_partial_data, recv_permit });
                     None
                 }
                 T1MessageBody::SpiceChunkEndorsement(endorsement) => {
-                    self.spice_core_writer_adapter.send(SpiceChunkEndorsementMessage(endorsement));
+                    self.spice_core_writer_adapter
+                        .send(SpiceChunkEndorsementMessage(endorsement, recv_permit));
                     None
                 }
-                T1MessageBody::SpicePartialDataRequest(request) => {
-                    self.spice_data_distributor_adapter.send(request);
+                T1MessageBody::SpiceDataRequest(request) => {
+                    self.spice_data_distributor_adapter
+                        .send(SpiceDataRequestMessage { request, recv_permit });
                     None
                 }
                 T1MessageBody::SpiceChunkContractAccesses(accesses) => {
                     self.spice_data_distributor_adapter
-                        .send(SpiceChunkContractAccessesMessage(accesses));
+                        .send(SpiceChunkContractAccessesMessage(accesses, recv_permit));
                     None
                 }
                 T1MessageBody::SpiceContractCodeRequest(request) => {
                     self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeRequestMessage(request));
+                        .send(SpiceContractCodeRequestMessage(request, recv_permit));
                     None
                 }
                 T1MessageBody::SpiceContractCodeResponse(response) => {
                     self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeResponseMessage(response));
+                        .send(SpiceContractCodeResponseMessage(response, recv_permit));
                     None
                 }
             },
@@ -981,6 +1044,7 @@ impl NetworkState {
                         ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                             partial_encoded_chunk_request: request,
                             route_back: msg_hash,
+                            recv_permit,
                         },
                     );
                     None
@@ -990,12 +1054,14 @@ impl NetworkState {
                         ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                             partial_encoded_chunk_response: response,
                             received_time: clock.now().into(),
+                            recv_permit,
                         },
                     );
                     None
                 }
                 T2MessageBody::ChunkStateWitnessAck(ack) => {
-                    self.partial_witness_adapter.send(ChunkStateWitnessAckMessage(ack));
+                    self.partial_witness_adapter
+                        .send(ChunkStateWitnessAckMessage(ack, recv_permit));
                     None
                 }
                 T2MessageBody::StateHeaderRequest(request) => {
@@ -1005,10 +1071,12 @@ impl NetworkState {
                             addr: Some(request.addr),
                             account_id: None,
                         },
+                        is_direct: false,
                         body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
                             shard_id: request.shard_id,
                             sync_hash: request.sync_hash,
                         }),
+                        recv_permit,
                     });
                     None
                 }
@@ -1019,25 +1087,27 @@ impl NetworkState {
                             addr: Some(request.addr),
                             account_id: None,
                         },
+                        is_direct: false,
                         body: Tier3RequestBody::StatePart(StatePartRequestBody {
                             shard_id: request.shard_id,
                             sync_hash: request.sync_hash,
-                            part_id: request.part_id,
+                            part_idx: request.part_idx,
                         }),
+                        recv_permit,
                     });
                     None
                 }
                 T2MessageBody::PartialEncodedContractDeploys(deploys) => {
                     self.partial_witness_adapter
-                        .send(PartialEncodedContractDeploysMessage(deploys));
+                        .send(PartialEncodedContractDeploysMessage(deploys, recv_permit));
                     None
                 }
                 T2MessageBody::StateRequestAck(ack) => {
                     self.client
                         .send_async(
-                            StateResponseReceived {
+                            StateRequestUpdateMessage {
                                 peer_id: msg_author,
-                                state_response: StateResponse::Ack(ack),
+                                update: StateRequestUpdate::Ack(ack),
                             }
                             .span_wrap(),
                         )
@@ -1072,6 +1142,23 @@ impl NetworkState {
         mut msg: Box<RoutedMessage>,
     ) -> RoutedAction {
         let for_me = self.message_for_me(msg.target());
+        if for_me && msg.body().must_arrive_on_route_back() {
+            if let Some(reason) = self.unsolicited_response_reason(&msg) {
+                metrics::ROUTED_MESSAGE_DROPPED.with_label_values(&[msg.body_variant()]).inc();
+                // A peer supplies the body, and a `TxStatusResponse` carries a whole
+                // `FinalExecutionOutcomeView`, so log the sender and the variant, not the body.
+                tracing::debug!(
+                    target: "network",
+                    from = ?from,
+                    author = ?msg.author(),
+                    addressed_to = ?msg.target(),
+                    body = msg.body_variant(),
+                    reason,
+                    "dropping a routed response that answers no request this node sent",
+                );
+                return RoutedAction::Dropped;
+            }
+        }
         if for_me {
             // Network-wide dedup: check if we already received this message
             // (could arrive via both T1 and T2).
@@ -1115,6 +1202,7 @@ impl NetworkState {
         peer_id: PeerId,
         msg: PeerMessage,
         was_requested: bool,
+        recv_permit: RecvMessagePermit,
     ) -> Result<Option<PeerMessage>, ReasonForBan> {
         Ok(match msg {
             PeerMessage::Routed(msg) => {
@@ -1125,6 +1213,7 @@ impl NetworkState {
                     peer_id.clone(),
                     msg_hash,
                     msg.body_owned(),
+                    recv_permit,
                 )
                 .await
                 .map(|body| {
@@ -1160,7 +1249,7 @@ impl NetworkState {
             PeerMessage::Transaction(transaction) => {
                 self.client
                     .send_async(ProcessTxRequest {
-                        transaction,
+                        transaction: transaction.into(),
                         is_forwarded: false,
                         check_only: false,
                     })
@@ -1178,25 +1267,46 @@ impl NetworkState {
             }
             PeerMessage::Challenge(_) => None,
             PeerMessage::StateRequestHeader(shard_id, sync_hash) => {
-                let response = self
-                    .state_request_adapter
-                    .send_async(StateRequestHeader { shard_id, sync_hash })
-                    .await;
-                response.ok().flatten().map(|r| PeerMessage::VersionedStateResponse(*r.0))
+                self.peer_manager_adapter.send(Tier3Request {
+                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
+                    is_direct: true,
+                    body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
+                        shard_id,
+                        sync_hash,
+                    }),
+                    recv_permit,
+                });
+                None
             }
-            PeerMessage::StateRequestPart(shard_id, sync_hash, part_id) => {
-                let response = self
-                    .state_request_adapter
-                    .send_async(StateRequestPart { shard_id, sync_hash, part_id })
-                    .await;
-                response.ok().flatten().map(|r| PeerMessage::VersionedStateResponse(*r.0))
+            PeerMessage::StateRequestPart(shard_id, sync_hash, part_idx) => {
+                self.peer_manager_adapter.send(Tier3Request {
+                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
+                    is_direct: true,
+                    body: Tier3RequestBody::StatePart(StatePartRequestBody {
+                        shard_id,
+                        sync_hash,
+                        part_idx,
+                    }),
+                    recv_permit,
+                });
+                None
+            }
+            PeerMessage::StateRequestAck(ack) => {
+                self.client
+                    .send_async(
+                        StateRequestUpdateMessage { peer_id, update: StateRequestUpdate::Ack(ack) }
+                            .span_wrap(),
+                    )
+                    .await
+                    .ok();
+                None
             }
             PeerMessage::VersionedStateResponse(info) => {
                 self.client
                     .send_async(
-                        StateResponseReceived {
+                        StateRequestUpdateMessage {
                             peer_id,
-                            state_response: StateResponse::State(info.into()),
+                            update: StateRequestUpdate::State(info.into()),
                         }
                         .span_wrap(),
                     )
@@ -1205,16 +1315,43 @@ impl NetworkState {
                 None
             }
             PeerMessage::EpochSyncRequest => {
-                self.client.send(EpochSyncRequestMessage { from_peer: peer_id });
+                // Get a memory permit for the response before handling the request.
+                // We use an estimated size, later the permit will be reduced to the actual size.
+                if let Some(response_permit) =
+                    self.outgoing_queue_limiter.try_acquire(EPOCH_SYNC_RESPONSE_BYTES)
+                {
+                    self.client.send(EpochSyncRequestMessage {
+                        from_peer: peer_id,
+                        recv_permit,
+                        response_permit,
+                    });
+                } else {
+                    metrics::MessageDropped::OutgoingQueueLimitExceeded
+                        .inc_msg_type("EpochSyncResponse");
+                    tracing::warn!(
+                        target: "network",
+                        %peer_id,
+                        "outgoing queue saturated; dropping epoch sync request",
+                    );
+                }
                 None
             }
             PeerMessage::EpochSyncResponse(proof) => {
-                self.client.send(EpochSyncResponseMessage { from_peer: peer_id, proof });
+                self.client.send(EpochSyncResponseMessage {
+                    from_peer: peer_id,
+                    proof,
+                    recv_permit,
+                });
                 None
             }
             PeerMessage::OptimisticBlock(ob) => {
                 self.client.send(
-                    OptimisticBlockMessage { from_peer: peer_id, optimistic_block: ob }.span_wrap(),
+                    OptimisticBlockMessage {
+                        from_peer: peer_id,
+                        optimistic_block: ob,
+                        recv_permit,
+                    }
+                    .span_wrap(),
                 );
                 None
             }
@@ -1262,7 +1399,7 @@ impl NetworkState {
     }
 
     /// Broadcast snapshot hosts to a single peer via its gossip demux.
-    /// Deduplicates by peer_id, keeping the highest epoch_height.
+    /// Deduplicates by peer_id, keeping the freshest info.
     async fn gossip_snapshot_hosts_to_peer(
         self: Arc<Self>,
         peer_id: PeerId,
@@ -1278,9 +1415,8 @@ impl NetworkState {
                     let res = ds.iter().map(|_| ()).collect();
                     let mut sum = HashMap::<_, Arc<SnapshotHostInfo>>::new();
                     for d in ds.into_iter().flatten() {
-                        if sum.get(&d.peer_id).map_or(true, |old| old.epoch_height < d.epoch_height)
-                        {
-                            sum.insert(d.peer_id.clone(), d);
+                        if sum.get(d.peer_id()).is_none_or(|old| old.freshness() < d.freshness()) {
+                            sum.insert(d.peer_id().clone(), d);
                         }
                     }
                     let msg = Arc::new(PeerMessage::SyncSnapshotHosts(SyncSnapshotHosts {
@@ -1350,8 +1486,10 @@ impl NetworkState {
     ) -> Option<SnapshotHostInfoError> {
         let this = self.clone();
         self.spawn("add_snapshot_hosts", async move {
+            let load_validators =
+                || this.accounts_data.load().data.values().map(|d| d.peer_id.clone()).collect();
             // Verify and add the new data to the internal state.
-            let (new_data, err) = this.snapshot_hosts.clone().insert(hosts).await;
+            let (new_data, err) = this.snapshot_hosts.clone().insert(hosts, load_validators).await;
             // Broadcast any valid new data, even if an err was returned.
             // The presence of one invalid entry doesn't invalidate the remaining ones.
             if new_data.is_empty() {
@@ -1436,7 +1574,7 @@ impl NetworkState {
                                 clock.sleep(timeout).await;
                                 match this.graph.load().local_edges.get(&other_peer) {
                                     Some(edge) if edge.edge_type() == EdgeState::Active => return,
-                                    _ => transport.disconnect_peer(&other_peer, None),
+                                    _ => transport.disconnect_peer(tcp::Tier::T2, &other_peer),
                                 }
                             }
                         }))
@@ -1496,6 +1634,49 @@ impl NetworkState {
     /// Collects and returns PeerInfos for all directly connected TIER2 peers.
     pub fn get_direct_peers(self: &Arc<Self>) -> Vec<PeerInfo> {
         self.peers.tier2().into_values().map(|s| s.peer_info).collect()
+    }
+
+    /// Records the IP at which a TIER2 peer sees us, as reported in its
+    /// PeersResponse, and re-evaluates our public address.
+    pub fn record_my_reported_ip(&self, peer_id: &PeerId, ip: IpAddr) {
+        self.peers.update_my_reported_ip(peer_id, ip);
+        self.refresh_my_public_addr();
+    }
+
+    /// Re-evaluates our public address by a vote over the IPs reported by the connected
+    /// TIER2 peers (see `public_addr::vote`). A configured `tier3_public_addr` is kept.
+    pub fn refresh_my_public_addr(&self) {
+        if self.config.tier3_public_addr.is_some() {
+            return;
+        }
+        // The vote only decides the IP. The port always comes from the config.
+        let Some(node_addr) = &self.config.node_addr else {
+            return;
+        };
+        let port = node_addr.port();
+        let mut my_public_addr = self.my_public_addr.write();
+        let reports = self
+            .peers
+            .tier2()
+            .into_values()
+            .filter_map(|s| Some((s.peer_info.addr?.ip(), s.my_reported_ip?)));
+        let vote = public_addr::vote(
+            reports,
+            node_addr.ip(),
+            self.config.allow_private_ip_in_public_addrs,
+        );
+        metrics::TIER3_PUBLIC_ADDR_GROUPS.set(vote.groups as i64);
+        metrics::TIER3_PUBLIC_ADDR_RUNNER_UP_GROUPS.set(vote.runner_up_groups as i64);
+        let addr = vote.ip.map(|ip| SocketAddr::new(ip, port));
+        if *my_public_addr == addr {
+            return;
+        }
+        tracing::info!(target: "network", ?addr, "own public address for tier3 state sync changed");
+        metrics::TIER3_PUBLIC_ADDR.reset();
+        if let Some(addr) = addr {
+            metrics::TIER3_PUBLIC_ADDR.with_label_values(&[&addr.to_string()]).set(1);
+        }
+        *my_public_addr = addr;
     }
 
     /// Sets the chain info, and updates the set of TIER1 keys.

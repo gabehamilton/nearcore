@@ -1,6 +1,8 @@
 //! Chain Client Configuration
 use crate::MutableConfigValue;
 use bytesize::ByteSize;
+#[cfg(feature = "schemars")]
+use near_parameters::view::Rational32SchemarsProvider;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::types::{
     AccountId, BlockHeight, BlockHeightDelta, Gas, NumBlocks, NumSeats, ShardId,
@@ -24,19 +26,16 @@ pub enum LogSummaryStyle {
     Colored,
 }
 
+/// How far above the head a block can be and still be of interest. The client applies this
+/// bound when deciding whether to accept an incoming block while syncing, and the blocks delay
+/// tracker applies it when deciding whether to record one.
+pub const BLOCK_HORIZON: BlockHeightDelta = 500;
+
 /// Minimum number of epochs for which we keep store data
 pub const MIN_GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
 /// Default number of epochs for which we keep store data
 pub const DEFAULT_GC_NUM_EPOCHS_TO_KEEP: u64 = 5;
-
-/// Default number of concurrent requests to external storage to fetch state parts.
-pub const DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_EXTERNAL: u8 = 25;
-pub const DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_ON_CATCHUP_EXTERNAL: u8 = 5;
-
-/// The default number of attempts to obtain a state part from peers in the network
-/// before giving up and downloading it from external storage.
-pub const DEFAULT_EXTERNAL_STORAGE_FALLBACK_THRESHOLD: u64 = 3;
 
 /// We haven't observed meaningful gains from higher compression levels. Even `-5` produced a result close to
 /// levels 1–3. Therefore we keep 1 as the default.
@@ -170,37 +169,6 @@ impl GCConfig {
     }
 }
 
-fn default_num_concurrent_requests() -> u8 {
-    DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_EXTERNAL
-}
-
-fn default_num_concurrent_requests_during_catchup() -> u8 {
-    DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_ON_CATCHUP_EXTERNAL
-}
-
-fn default_external_storage_fallback_threshold() -> u64 {
-    DEFAULT_EXTERNAL_STORAGE_FALLBACK_THRESHOLD
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct ExternalStorageConfig {
-    /// Location of state parts.
-    pub location: ExternalStorageLocation,
-    /// When fetching state parts from external storage, throttle fetch requests
-    /// to this many concurrent requests.
-    #[serde(default = "default_num_concurrent_requests")]
-    pub num_concurrent_requests: u8,
-    /// During catchup, the node will use a different number of concurrent requests
-    /// to reduce the performance impact of state sync.
-    #[serde(default = "default_num_concurrent_requests_during_catchup")]
-    pub num_concurrent_requests_during_catchup: u8,
-    /// The number of attempts the node will make to obtain a part from peers in
-    /// the network before it fetches from external storage.
-    #[serde(default = "default_external_storage_fallback_threshold")]
-    pub external_storage_fallback_threshold: u64,
-}
-
 /// Supported external storage backends and their minimal config.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -222,17 +190,47 @@ fn default_state_parts_compression_level() -> i32 {
 }
 
 pub fn default_archival_writer_polling_interval() -> Duration {
-    Duration::seconds(1)
+    Duration::seconds(5)
+}
+
+/// The reader is allowed to lag the chain, and it polls only while it has nothing to
+/// pull.
+pub fn default_archival_reader_polling_interval() -> Duration {
+    Duration::seconds(5)
+}
+
+pub fn default_archival_writer_catch_up_throttle() -> Duration {
+    // GCS allows about one mutation per second on a single object, and the writer
+    // rewrites the cloud heads once per batch.
+    // TODO(cloud_archival): consider a faster catch-up, rewriting the heads less
+    // often, or waiting per head object against its own last write.
+    Duration::milliseconds(1100)
 }
 
 pub fn default_snapshot_every_n_epochs() -> u64 {
     10
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CloudArchivalReaderConfig {
+    /// Interval at which the reader checks the bucket for data past its own head.
+    #[serde(with = "near_time::serde_duration_as_std")]
+    #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
+    #[serde(default = "default_archival_reader_polling_interval")]
+    pub polling_interval: Duration,
+}
+
+impl Default for CloudArchivalReaderConfig {
+    fn default() -> Self {
+        Self { polling_interval: default_archival_reader_polling_interval() }
+    }
+}
+
 /// Configuration for a cloud-based archival writer. If this config is present, the writer is enabled and
 /// writes chunk-related data based on the tracked shards. This config also controls additional archival
 /// behavior such as block data and polling interval.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CloudArchivalWriterConfig {
     /// Determines whether block-related data should be written to cloud storage.
@@ -245,6 +243,13 @@ pub struct CloudArchivalWriterConfig {
     #[serde(default = "default_archival_writer_polling_interval")]
     pub polling_interval: Duration,
 
+    /// Delay between consecutive batches while the writer is catching up, pacing
+    /// how fast it uploads to the storage backend.
+    #[serde(with = "near_time::serde_duration_as_std")]
+    #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
+    #[serde(default = "default_archival_writer_catch_up_throttle")]
+    pub catch_up_throttle: Duration,
+
     /// Cadence of state snapshots, in epochs. Higher values reduce bucket cost at
     /// the expense of potentially longer delta replay during reader bootstrap.
     #[serde(default = "default_snapshot_every_n_epochs")]
@@ -256,6 +261,7 @@ impl Default for CloudArchivalWriterConfig {
         Self {
             archive_block_data: false,
             polling_interval: default_archival_writer_polling_interval(),
+            catch_up_throttle: default_archival_writer_catch_up_throttle(),
             snapshot_every_n_epochs: default_snapshot_every_n_epochs(),
         }
     }
@@ -325,10 +331,6 @@ pub enum SyncConfig {
     /// Syncs state from the peers without reading anything from external storage.
     #[default]
     Peers,
-    /// Expects parts to be available in external storage.
-    ///
-    /// Usually as a fallback after some number of attempts to use peers.
-    ExternalStorage(ExternalStorageConfig),
 }
 
 impl SyncConfig {
@@ -394,22 +396,6 @@ pub struct StateSyncConfig {
     /// Zstd compression level for state parts.
     #[serde(default = "default_state_parts_compression_level")]
     pub parts_compression_lvl: i32,
-}
-
-impl StateSyncConfig {
-    /// Deprecated: cloud state sync is deprecated. Use peer-based state sync instead.
-    pub fn gcs_with_bucket(bucket: String) -> Self {
-        Self {
-            sync: SyncConfig::ExternalStorage(ExternalStorageConfig {
-                location: ExternalStorageLocation::GCS { bucket },
-                num_concurrent_requests: DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_EXTERNAL,
-                num_concurrent_requests_during_catchup:
-                    DEFAULT_STATE_SYNC_NUM_CONCURRENT_REQUESTS_ON_CATCHUP_EXTERNAL,
-                external_storage_fallback_threshold: DEFAULT_EXTERNAL_STORAGE_FALLBACK_THRESHOLD,
-            }),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -536,7 +522,7 @@ pub fn default_header_sync_stall_ban_timeout() -> Duration {
     Duration::seconds(120)
 }
 
-pub fn default_state_sync_external_timeout() -> Duration {
+pub fn default_block_request_timeout() -> Duration {
     Duration::seconds(60)
 }
 
@@ -546,10 +532,6 @@ pub fn default_state_sync_p2p_timeout() -> Duration {
 
 pub fn default_state_sync_retry_backoff() -> Duration {
     Duration::seconds(1)
-}
-
-pub fn default_state_sync_external_backoff() -> Duration {
-    Duration::seconds(60)
 }
 
 pub fn default_chunk_wait_mult() -> Rational32 {
@@ -608,6 +590,11 @@ pub fn default_trie_viewer_state_size_limit() -> Option<u64> {
     Some(50_000)
 }
 
+// Kept in sync with `near_runtime`'s `DEFAULT_VIEW_ACCESS_KEYS_LIMIT`.
+pub fn default_view_access_keys_limit() -> u32 {
+    100
+}
+
 pub fn default_transaction_pool_size_limit() -> Option<u64> {
     Some(100_000_000) // 100 MB.
 }
@@ -626,6 +613,17 @@ pub fn default_enable_multiline_logging() -> Option<bool> {
 
 pub fn default_produce_chunk_add_transactions_time_limit() -> Option<Duration> {
     Some(Duration::milliseconds(200))
+}
+
+/// The share of the time limit for adding transactions to a chunk that ECCs may take.
+pub fn default_ecc_time_share() -> Rational32 {
+    Rational32::new(1, 2)
+}
+
+/// The share of the size limit of the transaction pool that ECCs may fill. Kept in sync with
+/// `near_pool`'s `DEFAULT_ECC_SIZE_SHARE`.
+pub fn default_ecc_pool_size_share() -> Rational32 {
+    Rational32::new(1, 10)
 }
 
 /// Returns the default size of the OrphanStateWitnessPool, ie. the maximum number of
@@ -651,7 +649,7 @@ pub fn default_enable_early_prepare_transactions() -> bool {
 /// Returns the default value for `chunks_cache_height_horizon`.
 /// A chunk is out of rear horizon if its height + chunks_cache_height_horizon < largest_seen_height.
 pub fn default_chunks_cache_height_horizon() -> BlockHeightDelta {
-    128
+    2
 }
 
 /// Config for the Chunk Distribution Network feature.
@@ -682,6 +680,15 @@ pub enum ProtocolVersionCheckConfig {
     Next,
     #[default]
     NextNext,
+}
+
+/// Adversarial behavior of the node. Do not enable in production.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AdversarialMode {
+    /// No adversarial behavior. The `adv_*` RPC methods are rejected.
+    None,
+    /// The `adv_*` RPC methods are accepted.
+    Rpc,
 }
 
 /// ClientConfig where some fields can be updated at runtime.
@@ -729,18 +736,15 @@ pub struct ClientConfig {
     pub header_sync_stall_ban_timeout: Duration,
     /// Expected increase of header head height per second during header sync
     pub header_sync_expected_height_per_second: u64,
-    /// How long to wait for a response from centralized state sync
+    /// How long to wait for a state sync block request response
     #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
-    pub state_sync_external_timeout: Duration,
+    pub block_request_timeout: Duration,
     /// How long to wait for a response from p2p state sync
     #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
     pub state_sync_p2p_timeout: Duration,
     /// How long to wait after a failed state sync request
     #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
     pub state_sync_retry_backoff: Duration,
-    /// Additional waiting period after a failed request to external storage
-    #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
-    pub state_sync_external_backoff: Duration,
     /// Minimum number of peers to start syncing.
     pub min_num_peers: usize,
     /// Period between logging summary information.
@@ -754,9 +758,6 @@ pub struct ClientConfig {
     pub epoch_length: BlockHeightDelta,
     /// Number of block producer seats
     pub num_block_producer_seats: NumSeats,
-    /// Time to persist Accounts Id in the router without removing them.
-    #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
-    pub ttl_account_id_router: Duration,
     /// Time between check to perform catchup.
     #[cfg_attr(feature = "schemars", schemars(with = "DurationSchemarsProvider"))]
     pub catchup_step_period: Duration,
@@ -830,6 +831,9 @@ pub struct ClientConfig {
     pub state_request_server_threads: usize,
     /// Upper bound of the byte size of contract state that is still viewable. None is no limit
     pub trie_viewer_state_size_limit: Option<u64>,
+    /// Upper bound on the number of access keys returned by a `view_access_key_list`
+    /// query.
+    pub view_access_keys_limit: u32,
     /// Max burnt gas per view method.  If present, overrides value stored in
     /// genesis file.  The value only affects the RPCs without influencing the
     /// protocol thus changing it per-node doesn’t affect the blockchain.
@@ -864,6 +868,15 @@ pub struct ClientConfig {
     /// longer than the specified duration, which helps to produce the chunk quickly.
     #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub produce_chunk_add_transactions_time_limit: MutableConfigValue<Option<Duration>>,
+    /// The share of `produce_chunk_add_transactions_time_limit` that ECCs may take when a chunk is
+    /// produced. Signed transactions go first, and ECCs get what they leave of the limit, but no
+    /// more than this share of it. If there is no time limit, the share is of the default one.
+    /// Zero keeps ECCs out of chunks.
+    pub ecc_time_share: MutableConfigValue<Rational32>,
+    /// The share of the size limit of the transaction pool that ECCs may fill. Zero keeps ECCs out
+    /// of the pool.
+    #[cfg_attr(feature = "schemars", schemars(with = "Rational32SchemarsProvider"))]
+    pub ecc_pool_size_share: Rational32,
     /// Optional config for the Chunk Distribution Network feature.
     /// If set to `None` then this node does not participate in the Chunk Distribution Network.
     /// Nodes not participating will still function fine, but possibly with higher
@@ -898,12 +911,12 @@ pub struct ClientConfig {
     pub enable_early_prepare_transactions: bool,
     /// Height horizon for the chunk cache. A chunk is removed from the cache
     /// if its height + chunks_cache_height_horizon < largest_seen_height.
-    /// The default value is DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON.
+    /// The default value is given by default_chunks_cache_height_horizon().
     pub chunks_cache_height_horizon: BlockHeightDelta,
     /// If true, SPICE nodes track uncertified transactions in a pending
-    /// transaction queue to enforce P_MAX, nonce, gas-key, and deploy
-    /// constraints during chunk production and RPC validation. Disabled by
-    /// default; only meaningful when SPICE is active.
+    /// transaction queue to enforce P_MAX, nonce, and gas-key constraints
+    /// during chunk production and RPC validation. Disabled by default; only
+    /// meaningful when SPICE is active.
     #[cfg(feature = "protocol_feature_spice")]
     pub spice_pending_transaction_queue_enabled: bool,
 }

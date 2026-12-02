@@ -1,8 +1,10 @@
 use crate::Block;
+use crate::spice::core::get_execution_result_from_store;
 use crate::types::{ApplyChunkBlockContext, ApplyChunkResult, RuntimeAdapter};
 use crate::update_shard::NewChunkResult;
-use near_chain_primitives::Error;
+use near_chain_primitives::{ApplyChunksMode, Error};
 use near_epoch_manager::EpochManagerAdapter;
+use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
 use near_primitives::block::BlockHeader;
 use near_primitives::chunk_apply_stats::ChunkApplyStats;
@@ -11,12 +13,14 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
     ProcessedReceipt, ProcessedReceiptMetadata, ReceiptSource, ReceiptToTxInfo,
 };
-use near_primitives::shard_layout::ShardUId;
+use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::transaction::ExecutionOutcomeWithProof;
 use near_primitives::types::{BlockExecutionResults, BlockHeight, ShardId};
+use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::trie_store::TrieStoreUpdateAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::{StoreUpdate, WrappedTrieChanges};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Column-gating flags read by `apply_chunk_postprocessing`. Lives in the
 /// chain crate so both the spice executor and the chain-side apply path
@@ -73,6 +77,7 @@ pub fn apply_chunk_postprocessing(
         outgoing_receipts,
         processed_receipts,
         receipt_to_tx,
+        external_calls,
         stats,
         ..
     } = apply_result;
@@ -117,13 +122,28 @@ pub fn apply_chunk_postprocessing(
     );
 
     if config.save_tx_outcomes {
+        let outcomes_with_proofs: Vec<_> = outcomes
+            .into_iter()
+            .zip(outcome_paths)
+            .map(|(outcome_with_id, proof)| {
+                (
+                    outcome_with_id.id,
+                    ExecutionOutcomeWithProof { outcome: outcome_with_id.outcome, proof },
+                )
+            })
+            .collect();
         store_update.chain_store_update().set_outcomes_with_proofs(
             block_hash,
             shard_id,
-            outcomes,
-            outcome_paths,
+            &outcomes_with_proofs,
         );
+        let ecc_ids_and_hashes: Vec<_> =
+            external_calls.iter().map(|inclusion| (inclusion.unique_id, inclusion.hash)).collect();
+        store_update.chain_store_update().set_external_call_hashes(block_hash, &ecc_ids_and_hashes);
     }
+    // Every node that applies the chunk caches its calls. One that keeps no outcomes uses them
+    // to drop repeats.
+    runtime_adapter.external_call_cache().remember(block_hash, height, &external_calls);
     if config.save_receipt_to_tx {
         store_update.chain_store_update().set_receipt_to_tx(&receipt_to_tx);
     }
@@ -216,22 +236,71 @@ fn write_processed_receipts(
 
 pub fn build_spice_apply_chunk_block_context(
     block_header: &BlockHeader,
+    prev_block_header: &BlockHeader,
     prev_block_execution_results: &BlockExecutionResults,
     epoch_manager: &dyn EpochManagerAdapter,
 ) -> Result<ApplyChunkBlockContext, Error> {
     // TODO(spice): gas price should be based on execution results and not part of the
     // block since it's calculated based on gas usage during execution.
-    let gas_price = block_header.next_gas_price();
+    let gas_price = prev_block_header.next_gas_price();
     let congestion_info =
         build_block_congestion_info(block_header, prev_block_execution_results, epoch_manager)?;
     let bandwidth_requests =
         build_block_bandwidth_requests(block_header, prev_block_execution_results, epoch_manager)?;
     Ok(ApplyChunkBlockContext::from_header(
         block_header,
+        prev_block_header,
         gas_price,
         congestion_info,
         bandwidth_requests,
     ))
+}
+
+/// Per-shard congestion info for transaction admission, from `block_header`'s
+/// executed `ChunkExtra`s (typically the last certified block). Each shard is
+/// read via [`spice_shard_congestion_info`], so it works without tracking every
+/// shard; shards neither tracked nor yet certified are omitted.
+pub fn spice_block_congestion_info(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_header: &BlockHeader,
+) -> Result<BlockCongestionInfo, Error> {
+    let shard_layout = epoch_manager.get_shard_layout(block_header.epoch_id())?;
+    let mut result = BTreeMap::new();
+    for shard_id in shard_layout.shard_ids() {
+        if let Some(extended) =
+            spice_shard_congestion_info(chain_store, &shard_layout, block_header, shard_id)
+        {
+            result.insert(shard_id, extended);
+        }
+    }
+    Ok(BlockCongestionInfo::new(result))
+}
+
+/// Congestion info for a single shard from `block_header`'s executed `ChunkExtra`,
+/// for transaction admission. Prefers the locally executed `ChunkExtra`, falling
+/// back to the chain-wide certified result in `DBCol::execution_results` (like
+/// `SpiceCoreReader::get_trusted_chunk_extra`), so it works without tracking the
+/// shard. Returns `None` when the shard is neither tracked nor yet certified.
+/// `missed_chunks_count` is 0 (see `build_block_congestion_info`). Prefer this
+/// over [`spice_block_congestion_info`] when only one shard's entry is needed.
+pub fn spice_shard_congestion_info(
+    chain_store: &ChainStoreAdapter,
+    shard_layout: &ShardLayout,
+    block_header: &BlockHeader,
+    shard_id: ShardId,
+) -> Option<ExtendedCongestionInfo> {
+    let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, shard_layout);
+    let chunk_store = chain_store.chunk_store();
+    let congestion_info =
+        if let Ok(chunk_extra) = chunk_store.get_chunk_extra(block_header.hash(), &shard_uid) {
+            chunk_extra.congestion_info()
+        } else {
+            get_execution_result_from_store(chain_store, block_header.hash(), shard_id)?
+                .chunk_extra
+                .congestion_info()
+        };
+    Some(ExtendedCongestionInfo::new(congestion_info, 0))
 }
 
 fn build_block_bandwidth_requests(
@@ -242,8 +311,11 @@ fn build_block_bandwidth_requests(
     let shard_layout = epoch_manager.get_shard_layout(&block_header.epoch_id())?;
     let prev_block_hash = block_header.prev_hash();
     let mut result = BTreeMap::new();
-    // TODO(spice-resharding): double-check if shards for block or prev_block should be
-    // used as keys.
+    // Keyed by this block's shards (consumed when applying its chunks); the
+    // prev-block mapping only locates the source execution result, keyed by the
+    // prev block's shard layout.
+    // TODO(spice-resharding): across a resharding boundary both children map to the
+    // same parent and inherit its requests unsplit. See dynamic_resharding.md.
     for shard_id in shard_layout.shard_ids() {
         let (_, prev_block_shard_id, _) =
             epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
@@ -268,8 +340,11 @@ fn build_block_congestion_info(
     let shard_layout = epoch_manager.get_shard_layout(&block_header.epoch_id())?;
     let prev_block_hash = block_header.prev_hash();
     let mut result = BTreeMap::new();
-    // TODO(spice-resharding): double-check if shards for block or prev_block should be
-    // used as keys.
+    // Keyed by this block's shards (consumed when applying its chunks); the
+    // prev-block mapping only locates the source execution result, keyed by the
+    // prev block's shard layout.
+    // TODO(spice-resharding): across a resharding boundary both children map to the
+    // same parent and inherit its congestion info unsplit. See dynamic_resharding.md.
     for shard_id in shard_layout.shard_ids() {
         let (_, prev_block_shard_id, _) =
             epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
@@ -278,8 +353,49 @@ fn build_block_congestion_info(
             .get(&prev_block_shard_id)
             .expect("block execution result should contain execution results for all shards");
         let congestion_info = prev_shard_execution_result.chunk_extra.congestion_info();
+        // Always 0: missing chunks apply as empty new chunks, so shards never
+        // stall (see chunk_executor_actor.rs); no missed-chunk backpressure.
         let missed_chunks_count = 0;
         result.insert(shard_id, ExtendedCongestionInfo::new(congestion_info, missed_chunks_count));
     }
     Ok(BlockCongestionInfo::new(result))
+}
+
+/// Whether this node can count on its own apply for `shard_id`'s chunk of `block`, holding the
+/// chunk's execution result and outgoing receipts without fetching anything.
+///
+/// `block` is a spice or last pre-spice block.
+///
+/// A catch-up shard never counts. Under spice the node gets its state at the epoch's first block
+/// from state sync and applies the later blocks only once the catchup is finished and its chunk
+/// executor has caught up, which can lag behind the head. So for the whole epoch it fetches what
+/// the shard produces and validates its witnesses like a node that does not track it, and takes
+/// what its executor produces as well as a repeat. A last pre-spice block applied the shard only
+/// if the node was caught up, which is not known here: a caught-up node then makes a wasted fetch
+/// rather than waiting on artifacts it may never have produced.
+pub fn applies_chunk_itself(
+    shard_tracker: &ShardTracker,
+    block: &BlockHeader,
+    shard_id: ShardId,
+) -> bool {
+    shard_tracker.should_apply_chunk(
+        ApplyChunksMode::ExcludeCatchupShards,
+        block.prev_hash(),
+        shard_id,
+    )
+}
+
+/// The shards of `block`'s layout for which [`applies_chunk_itself`] holds.
+///
+/// `block` is a spice or last pre-spice block.
+pub fn shards_applied_itself(
+    shard_tracker: &ShardTracker,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block: &BlockHeader,
+) -> Result<HashSet<ShardId>, Error> {
+    let shard_layout = epoch_manager.get_shard_layout(block.epoch_id())?;
+    Ok(shard_layout
+        .shard_ids()
+        .filter(|shard_id| applies_chunk_itself(shard_tracker, block, *shard_id))
+        .collect())
 }

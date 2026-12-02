@@ -3,7 +3,9 @@ pub mod test_utils;
 
 use crate::db::{GENESIS_CONGESTION_INFO_KEY, GENESIS_HEIGHT_KEY};
 use crate::trie::AccessOptions;
-use crate::{DBCol, GENESIS_STATE_ROOTS_KEY, Store, StoreUpdate, TrieAccess, TrieUpdate};
+use crate::{
+    DBCol, GENESIS_STATE_ROOTS_KEY, KeyLookupMode, Store, StoreUpdate, TrieAccess, TrieUpdate,
+};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_crypto::{PublicKey, PublicKeyHandle};
 use near_primitives::account::{AccessKey, Account};
@@ -13,7 +15,7 @@ use near_primitives::errors::StorageError;
 use near_primitives::hash::{CryptoHash, YieldId};
 use near_primitives::receipt::{
     BufferedReceiptIndices, DelayedReceiptIndices, PromiseYieldIndices, PromiseYieldTimeout,
-    Receipt, ReceivedData, VersionedReceiptEnum,
+    Receipt, ReceivedData, StateStoredReceipt, VersionedReceiptEnum,
 };
 use near_primitives::trie_key::{TrieKey, trie_key_parsers};
 use near_primitives::types::{
@@ -88,6 +90,22 @@ pub fn get_received_data(
     get(trie, &TrieKey::ReceivedData { receiver_id: receiver_id.clone(), data_id })
 }
 
+/// Returns the size (in bytes) of the trie value holding the `ReceivedData`
+/// for `data_id`, without loading — and therefore without recording into the
+/// state witness — the value itself. Returns `None` if there is no such entry.
+pub fn get_received_data_size(
+    state_update: &TrieUpdate,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) -> Result<Option<u32>, StorageError> {
+    let value_ptr = state_update.get_ref(
+        &TrieKey::ReceivedData { receiver_id: receiver_id.clone(), data_id },
+        KeyLookupMode::MemOrFlatOrTrie,
+        AccessOptions::DEFAULT,
+    )?;
+    Ok(value_ptr.map(|ptr| ptr.len()))
+}
+
 pub fn has_received_data(
     trie: &dyn TrieAccess,
     receiver_id: &AccountId,
@@ -134,7 +152,7 @@ pub fn get_delayed_receipt_indices(
 pub fn set_delayed_receipt(
     state_update: &mut TrieUpdate,
     delayed_receipts_indices: &mut DelayedReceiptIndices,
-    receipt: &Receipt,
+    receipt: &StateStoredReceipt,
 ) {
     set(
         state_update,
@@ -179,18 +197,15 @@ pub fn enqueue_promise_yield_timeout(
         .expect("Next available index for PromiseYield timeout queue exceeded the integer limit");
 }
 
-pub fn set_promise_yield_receipt(state_update: &mut TrieUpdate, receipt: &Receipt) {
-    match receipt.versioned_receipt() {
-        VersionedReceiptEnum::PromiseYield(action_receipt) => {
-            assert!(action_receipt.input_data_ids().len() == 1);
-            let key = TrieKey::PromiseYieldReceipt {
-                receiver_id: receipt.receiver_id().clone(),
-                data_id: action_receipt.input_data_ids()[0],
-            };
-            set(state_update, key, receipt);
-        }
-        _ => unreachable!("Expected PromiseYield receipt"),
-    }
+/// Stores a `PromiseYield` receipt until it is resumed. `data_id` is the only input data id of
+/// the receipt.
+pub fn set_promise_yield_receipt(
+    state_update: &mut TrieUpdate,
+    receipt: &Receipt,
+    data_id: CryptoHash,
+) {
+    let key = TrieKey::PromiseYieldReceipt { receiver_id: receipt.receiver_id().clone(), data_id };
+    set(state_update, key, receipt);
 }
 
 pub fn remove_promise_yield_receipt(
@@ -357,6 +372,11 @@ pub fn set_access_key_by_handle(
     key_handle: PublicKeyHandle,
     access_key: &AccessKey,
 ) {
+    debug_assert!(
+        access_key.gas_key_info().is_none() || access_key.nonce == 0,
+        "gas key access key must have nonce 0, got {}",
+        access_key.nonce
+    );
     set(state_update, TrieKey::access_key(account_id, key_handle), access_key);
 }
 
@@ -514,13 +534,9 @@ pub fn remove_account(
         if let Some(index) = nonce_index {
             gas_key_nonce_count += 1;
             gas_key_nonce_total_key_bytes += raw_key.len();
-            keys_to_remove.push(TrieKey::gas_key_nonce(
-                account_id.clone(),
-                key_handle.clone(),
-                index,
-            ));
+            keys_to_remove.push(TrieKey::gas_key_nonce(account_id.clone(), key_handle, index));
         } else {
-            keys_to_remove.push(TrieKey::access_key(account_id.clone(), key_handle.clone()));
+            keys_to_remove.push(TrieKey::access_key(account_id.clone(), key_handle));
         }
     }
     drop(lock);

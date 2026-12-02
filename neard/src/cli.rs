@@ -24,8 +24,6 @@ use near_primitives::merkle::compute_root_from_path;
 use near_primitives::types::{Gas, NumSeats, NumShards, ProtocolVersion, ShardId};
 use near_replay_archive_tool::ReplayArchiveCommand;
 use near_replay_tool::ReplayCommand;
-use near_state_parts::cli::StatePartsCommand;
-use near_state_parts_dump_check::cli::StatePartsDumpCheckCommand;
 use near_state_viewer::StateViewerSubCommand;
 use near_store::db::RocksDB;
 use near_store::{Mode, ShardUId};
@@ -35,6 +33,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -86,20 +85,6 @@ impl NeardCmd {
             latest_protocol = near_primitives::version::PROTOCOL_VERSION
         );
 
-        #[cfg(feature = "test_features")]
-        {
-            tracing::error!(
-                "this is a node compiled with adversarial behaviors, do not use in production"
-            );
-            if std::env::var("ADVERSARY_CONSENT").unwrap_or_default() != "1" {
-                tracing::error!(
-                    "to run a node with adversarial behavior enabled give your consent by setting an environment variable:"
-                );
-                tracing::error!("ADVERSARY_CONSENT=1");
-                std::process::exit(1);
-            }
-        }
-
         let home_dir = neard_cmd.opts.home.clone();
         let genesis_validation = if neard_cmd.opts.unsafe_fast_startup {
             GenesisValidationMode::UnsafeFast
@@ -137,9 +122,6 @@ impl NeardCmd {
             NeardSubCommand::ColdStore(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
             }
-            NeardSubCommand::StateParts(cmd) => {
-                cmd.run()?;
-            }
             NeardSubCommand::FlatStorage(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
             }
@@ -159,9 +141,6 @@ impl NeardCmd {
                     neard_cmd.opts.verbose_target(),
                     &neard_cmd.opts.o11y,
                 )?;
-            }
-            NeardSubCommand::StatePartsDumpCheck(cmd) => {
-                cmd.run()?;
             }
             NeardSubCommand::ReplayArchive(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
@@ -246,8 +225,8 @@ pub(super) enum NeardSubCommand {
     #[clap(alias = "verify_proof")]
     VerifyProof(VerifyProofSubCommand),
 
-    /// Connects to a NEAR node and sends ping messages to the accounts it sends
-    /// us after the handshake is completed, printing stats to stdout.
+    /// Connects to a NEAR node and sends ping messages to it, printing stats to
+    /// stdout.
     Ping(PingCommand),
 
     /// Mirror transactions from a source chain to a test chain with state forked
@@ -260,9 +239,6 @@ pub(super) enum NeardSubCommand {
 
     /// Testing tool for cold storage
     ColdStore(ColdStoreCommand),
-
-    /// Connects to a NEAR node and sends state parts requests after the handshake is completed.
-    StateParts(StatePartsCommand),
 
     /// Flat storage related tooling.
     FlatStorage(FlatStorageCommand),
@@ -278,9 +254,6 @@ pub(super) enum NeardSubCommand {
 
     /// Resets the network into a forked network at the given block height and state.
     ForkNetwork(ForkNetworkCommand),
-
-    /// Check completeness of dumped state parts of an epoch
-    StatePartsDumpCheck(StatePartsDumpCheckCommand),
 
     /// Replays the blocks in the chain from an archival node.
     ReplayArchive(ReplayArchiveCommand),
@@ -363,9 +336,6 @@ pub(super) struct InitCmd {
     /// from genesis configuration will be taken.
     #[clap(long)]
     max_gas_burnt_view: Option<Gas>,
-    /// Deprecated: cloud state sync is deprecated and will be removed in a future release.
-    #[clap(long, hide = true)]
-    state_sync_bucket: Option<String>,
 }
 
 /// Warns if unsupported build of the executable is used on mainnet or testnet.
@@ -388,6 +358,26 @@ fn check_release_build(chain: &str) {
                 "running a debug or nightly neard build on this chain is not recommended, ",
                 "consider recompiling with `cargo build -p neard --release`",
             ),
+        );
+    }
+}
+
+/// Panics when attempting to run a mainnet or testnet validator on an
+/// unsupported CPU architecture.
+///
+/// x86_64 is currently the only supported platform for mainnet or testnet
+/// validators. Running a validator on any other architecture (e.g. aarch64/ARM)
+/// risks diverging from the rest of the network, so we refuse to start rather
+/// than risk producing invalid blocks.
+fn check_validator_arch(chain: &str, is_validator: bool) {
+    if !cfg!(target_arch = "x86_64")
+        && is_validator
+        && [near_primitives::chains::MAINNET, near_primitives::chains::TESTNET].contains(&chain)
+    {
+        panic!(
+            "running a {chain} validator on the {} architecture is not supported; \
+             validators must run on x86_64",
+            std::env::consts::ARCH
         );
     }
 }
@@ -425,7 +415,6 @@ impl InitCmd {
             self.download_config_url.as_deref(),
             self.boot_nodes.as_deref(),
             self.max_gas_burnt_view,
-            self.state_sync_bucket.as_deref(),
         )
         .context("Failed to initialize configs")
     }
@@ -492,6 +481,10 @@ impl RunCmd {
             .unwrap_or_else(|e| panic!("Error loading config: {:#}", e));
 
         check_release_build(&near_config.client_config.chain_id);
+        check_validator_arch(
+            &near_config.client_config.chain_id,
+            near_config.validator_signer.get().is_some(),
+        );
         check_kernel_params();
 
         // Set current version in client config.
@@ -592,16 +585,22 @@ impl RunCmd {
                 UpdatableConfigLoader::new(updatable_configs.clone(), tx_config_update);
             let config_updater = ConfigUpdater::new(rx_config_update);
 
+            let start_result = nearcore::start_with_config_and_synchronization(
+                home_dir,
+                near_config,
+                ActorSystem::new(),
+                Some(tx_crash),
+                Some(config_updater),
+            )
+            .await;
+            if let Err(err) = &start_result {
+                if err.is::<nearcore::MissingAdversaryConsentError>() {
+                    tracing::error!(target: "neard", %err, "refusing to start the node");
+                    process::exit(1);
+                }
+            }
             let nearcore::NearNode { cold_store_loop_handle, resharding_handle, .. } =
-                nearcore::start_with_config_and_synchronization(
-                    home_dir,
-                    near_config,
-                    ActorSystem::new(),
-                    Some(tx_crash),
-                    Some(config_updater),
-                )
-                .await
-                .expect("start_with_config");
+                start_result.expect("start_with_config");
 
             let sig = loop {
                 let sig = wait_for_interrupt_signal(home_dir, &mut rx_crash).await;
