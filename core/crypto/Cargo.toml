@@ -36,6 +36,7 @@ near-config-utils.workspace = true
 near-schema-checker-lib.workspace = true
 rand = { workspace = true, optional = true }
 schemars = {workspace = true, optional = true }
+libcrux-ml-dsa = { workspace = true, optional = true }
 
 [dev-dependencies]
 bolero.workspace = true
@@ -61,6 +62,11 @@ harness = false
 default = ["rand"]
 rand = ["secp256k1/rand", "rand/getrandom", "ed25519-dalek/rand_core"]
 rand-std = ["secp256k1/rand-std"]
+# Compile the libcrux ML-DSA-65 backend (`ml_dsa_libcrux` module) alongside the
+# default aws-lc-rs one. Off by default: it does not change runtime behavior,
+# it only enables the second backend and the differential tests that
+# cross-check the two implementations against each other and FIPS 204.
+ml-dsa-libcrux = ["dep:libcrux-ml-dsa"]
 protocol_schema = [
     "near-schema-checker-lib/protocol_schema",
 ]
